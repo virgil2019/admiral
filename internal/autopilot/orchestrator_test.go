@@ -1514,6 +1514,174 @@ func newTestOrchestrator(t *testing.T, ms *mockStore, mlc *mockLinearClient, gh 
 
 // cleanupWorktree tests
 
+// TestBuildAutopilotPRBody_IncludesClosesIdentifier pins the PR body shape:
+// a `Closes <IDENTIFIER>` line using the Linear identifier (never the UUID),
+// keeping the provenance line and the truncated description.
+func TestBuildAutopilotPRBody_IncludesClosesIdentifier(t *testing.T) {
+	issue := &linear.Issue{
+		ID:          "b7e6c1e2-3f4a-4c5d-9e8f-0a1b2c3d4e5f", // UUID must NOT appear as the close ref
+		Identifier:  "GEO-504",
+		URL:         "https://linear.app/georgexu/issue/GEO-504/expose-owner-only-endpoint",
+		Description: "## Done criteria\n\nExpose GET /api/links/code/stats",
+	}
+	body := buildAutopilotPRBody(issue)
+
+	if !strings.HasPrefix(body, "Closes GEO-504\n") {
+		t.Errorf("body must start with the Closes line using the identifier; got:\n%s", body)
+	}
+	if strings.Contains(body, issue.ID) {
+		t.Errorf("body must reference the identifier, not the UUID %s; got:\n%s", issue.ID, body)
+	}
+	if !strings.Contains(body, "Autopilot run for GEO-504 — "+issue.URL) {
+		t.Errorf("body must keep the provenance line; got:\n%s", body)
+	}
+	if !strings.Contains(body, issue.Description) {
+		t.Errorf("body must keep the description; got:\n%s", body)
+	}
+
+	empty := buildAutopilotPRBody(&linear.Issue{ID: "uuid-only"})
+	if strings.Contains(empty, "Closes") {
+		t.Errorf("identifier-less issue must skip the Closes line; got:\n%s", empty)
+	}
+	if !strings.HasPrefix(empty, "Autopilot run for") {
+		t.Errorf("identifier-less issue must keep the provenance line; got:\n%s", empty)
+	}
+}
+
+// TestEnsureClosesLine_Idempotent covers the idempotency contract shared by
+// every PR-create / body-update path: an existing Closes/Fixes/Resolves for
+// the same identifier is left alone (content preserved), a different
+// identifier does not count, and the empty-identifier passthrough.
+func TestEnsureClosesLine_Idempotent(t *testing.T) {
+	const id = "GEO-504"
+	original := "Autopilot run for GEO-504 — https://linear.app/x\n\nSome description."
+
+	cases := []struct {
+		name string
+		body string
+		want string // empty = expect unchanged body
+	}{
+		{"missing", original, "Closes " + id + "\n\n" + original},
+		{"already closes", "Closes " + id + "\n\n" + original, ""},
+		{"mid-body closes", original + "\n\nCloses " + id + " there", ""},
+		{"already fixes", "Fixes " + id + "\n\n" + original, ""},
+		{"already resolves lowercase", "this resolves " + id + " downstream\n\n" + original, ""},
+		{"already fixed past tense", "Fixed " + id + " last week.\n\n" + original, ""},
+		{"already closed", "Closed " + id + " yesterday.\n\n" + original, ""},
+		{"suffix word boundary", "Closes " + id + "notes\n\n" + original, "Closes " + id + "\n\nCloses " + id + "notes\n\n" + original},
+		{"different identifier", "Closes GEO-1\n\n" + original, "Closes " + id + "\n\nCloses GEO-1\n\n" + original},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ensureClosesLine(tc.body, id)
+			want := tc.want
+			if want == "" {
+				want = tc.body
+			}
+			if got != want {
+				t.Errorf("ensureClosesLine(%q) =\n%q\nwant:\n%q", tc.name, got, want)
+			}
+		})
+	}
+
+	if got := ensureClosesLine(original, ""); got != original {
+		t.Errorf("empty identifier must pass body through unchanged; got %q", got)
+	}
+
+	// Word boundary: GEO-50 is a prefix of GEO-504 — a body that says
+	// "Fixes GEO-504" must NOT satisfy the check for GEO-50, or GEO-50
+	// silently never auto-closes (the exact failure this function exists
+	// to prevent).
+	body50 := "Fixes GEO-504 (sub-issue)\n\n" + original
+	if got := ensureClosesLine(body50, "GEO-50"); !strings.HasPrefix(got, "Closes GEO-50\n") {
+		t.Errorf("prefix identifier must still get its own Closes line; got:\n%s", got)
+	}
+}
+
+// TestEnsurePR_ExistingPR_GetsClosesLine drives ensurePR's existing-PR
+// branch against a fake gh: a Claude-authored PR body without the close
+// line must gain `Closes <IDENTIFIER>` via `gh pr edit`, and a second run
+// must be a no-op (idempotent patch).
+func TestEnsurePR_ExistingPR_GetsClosesLine(t *testing.T) {
+	dir := t.TempDir()
+	bodyFile := filepath.Join(dir, "body.txt")
+	captureFile := filepath.Join(dir, "edited-body.txt")
+	editLog := filepath.Join(dir, "edit.log")
+	initialBody := "My own PR body.\n\nSome notes."
+	if err := os.WriteFile(bodyFile, []byte(initialBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ghBin := filepath.Join(dir, "gh")
+	script := fmt.Sprintf(`#!/bin/sh
+case "$1 $2" in
+  "pr list")
+    echo "https://github.com/acme/repo/pull/42"
+    exit 0
+    ;;
+  "pr view")
+    if [ -f %q ]; then cat %q; else cat %q; fi
+    exit 0
+    ;;
+  "pr edit")
+    printf '%%s' "$5" > %q
+    echo x >> %q
+    exit 0
+    ;;
+esac
+exit 1
+`, captureFile, captureFile, bodyFile, captureFile, editLog)
+	if err := os.WriteFile(ghBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ms := &mockStore{}
+	o := newTestOrchestrator(t, ms, &mockLinearClient{}, &fakeGhProbe{})
+	o.cfg.GhBin = ghBin
+	f := newFlow(o, context.Background(), linear.AgentEvent{
+		IssueID:         "issue-511",
+		IssueIdentifier: "ABC-9",
+	})
+	f.worktreePath = dir
+	f.ghUser = "someuser"
+
+	issue := &linear.Issue{
+		ID:         "uuid-511",
+		Identifier: "ABC-9",
+		Title:      "Do a thing",
+		URL:        "https://linear.app/x/issue/ABC-9",
+	}
+
+	url, err := f.ensurePR(issue)
+	if err != nil {
+		t.Fatalf("ensurePR: %v", err)
+	}
+	if url != "https://github.com/acme/repo/pull/42" {
+		t.Errorf("expected existing PR URL, got %q", url)
+	}
+	edited, err := os.ReadFile(captureFile)
+	if err != nil {
+		t.Fatalf("gh pr edit was not called: %v", err)
+	}
+	if !strings.HasPrefix(string(edited), "Closes ABC-9\n\n") {
+		t.Errorf("edited body must start with the Closes line; got:\n%s", edited)
+	}
+	if !strings.Contains(string(edited), initialBody) {
+		t.Errorf("edited body must preserve the original content; got:\n%s", edited)
+	}
+
+	// Second run: the body now has the line — no further edit.
+	if _, err := f.ensurePR(issue); err != nil {
+		t.Fatalf("second ensurePR: %v", err)
+	}
+	logBytes, err := os.ReadFile(editLog)
+	if err != nil {
+		t.Fatalf("edit log missing: %v", err)
+	}
+	if n := strings.Count(string(logBytes), "x"); n != 1 {
+		t.Errorf("expected exactly 1 edit across both runs (idempotent patch), got %d", n)
+	}
+}
+
 func TestCleanupWorktree_WorktreeNotExists(t *testing.T) {
 	tmp := t.TempDir()
 	o := &Orchestrator{cfg: &config.Autopilot{RepoDir: tmp}, logger: slog.Default()}
