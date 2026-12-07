@@ -3542,6 +3542,59 @@ func TestDispatch_StaleSessionMention_BotIDUnset_Rejects(t *testing.T) {
 	}
 }
 
+// TestDispatch_StaleSessionCommand_RejectNotRun guards the rescue against
+// slash commands: "/status" or "/help" on a task-less delegated issue must
+// keep the existing rejection, not start a full claude run.
+func TestDispatch_StaleSessionCommand_RejectNotRun(t *testing.T) {
+	mlc := &mockLinearClient{
+		DelegateByIssue: map[string]string{"issue-cmd": "bot-user-1"},
+	}
+	ms := &mockStore{}
+	o := newTestOrchestrator(t, ms, mlc, &fakeGhProbe{})
+	o.botUserID = "bot-user-1"
+	ev := linear.AgentEvent{
+		SessionID:       "sess-cmd",
+		IssueID:         "issue-cmd",
+		IssueIdentifier: "CMD-1",
+		Action:          linear.ActionCreated,
+		SourceCommentID: "comment-cmd",
+		PromptContext:   "@admiral /status",
+	}
+
+	o.HandleAgentEvent(ev)
+
+	if got := ms.ClaimedSnapshot(); len(got) != 0 {
+		t.Errorf("command mention must not claim a run; got %v", got)
+	}
+	body := mlc.GetPostedBody()
+	if !strings.Contains(body, "Issue not assigned to admiral") && !strings.Contains(body, "/status") {
+		t.Errorf("command mention must be rejected (assign-first or command help), got: %s", body)
+	}
+	if strings.Contains(body, "processing") {
+		t.Errorf("command mention must not be treated as a live-task command; got: %s", body)
+	}
+}
+
+// TestStaleSessionTrigger_FoldsPromptedUserMessage pins the UserMessage →
+// PromptContext fold: buildPrompt reads only PromptContext, so removing the
+// fold silently drops the user's thread reply from the run prompt.
+func TestStaleSessionTrigger_FoldsPromptedUserMessage(t *testing.T) {
+	prompted := linear.AgentEvent{PromptContext: "", UserMessage: "target the API tests only"}
+	if got := staleSessionTrigger(prompted); got.PromptContext != "target the API tests only" {
+		t.Errorf("prompted fold: PromptContext = %q, want the user's reply", got.PromptContext)
+	}
+
+	mention := linear.AgentEvent{PromptContext: "delegate prompt", UserMessage: "thread noise"}
+	if got := staleSessionTrigger(mention); got.PromptContext != "delegate prompt" {
+		t.Errorf("mention passthrough: PromptContext = %q, want unchanged", got.PromptContext)
+	}
+
+	empty := linear.AgentEvent{PromptContext: "", UserMessage: ""}
+	if got := staleSessionTrigger(empty); got.PromptContext != "" {
+		t.Errorf("empty passthrough: PromptContext = %q, want empty", got.PromptContext)
+	}
+}
+
 // TestDispatch_FirstTimePrompted_RequestsAssign mirrors the @mention
 // case for a prompted (thread) event with no prior task.
 func TestDispatch_FirstTimePrompted_RequestsAssign(t *testing.T) {

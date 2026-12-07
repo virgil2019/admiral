@@ -276,6 +276,18 @@ func (o *Orchestrator) SetBotUserID(id string) {
 	o.botUserID = id
 }
 
+// staleSessionTrigger folds a prompted event's UserMessage into
+// PromptContext: buildPrompt reads only PromptContext, so without the fold
+// the user's thread reply never reaches the run prompt and the fresh run
+// starts "(assigned, no explicit prompt)" — silently ignoring exactly the
+// instruction the user retried with. Everything else passes through.
+func staleSessionTrigger(ev linear.AgentEvent) linear.AgentEvent {
+	if ev.PromptContext == "" && ev.UserMessage != "" {
+		ev.PromptContext = ev.UserMessage
+	}
+	return ev
+}
+
 func New(cfg *config.Autopilot, lc *linear.Client, db *store.Store, logger *slog.Logger) *Orchestrator {
 	slots := cfg.MaxConcurrentRuns
 	if slots <= 0 {
@@ -650,8 +662,19 @@ func (o *Orchestrator) dispatch(ev linear.AgentEvent) {
 		// missing fresh assign. Everything else (lookup error, empty or
 		// foreign delegate, unresolved bot id) fails closed to the
 		// rejection below.
-		if o.botUserID != "" {
-			dctx, dcancel := context.WithTimeout(o.baseCtx(), 5*time.Second)
+		// Explicit /commands are not deadlock escape hatches: /status or
+		// /help on a task-less issue must not spin up a full claude run.
+		// /reset was already intercepted above; any other command keeps the
+		// pre-existing rejection behavior. stripLeadingHandle covers raw
+		// (pre-envelope) payloads where "@admiral /status" still carries the
+		// handle; envelope-extracted text has none.
+		_, _, isCommand := parseMentionCommand(stripLeadingHandle(text))
+		if o.botUserID != "" && !isCommand {
+			// 15s covers the client's transient retry budget (sleeps of
+			// 1+2+4s) with headroom; the round-trip sits on the synchronous
+			// rejection path of every stray task-less mention, so the 30s
+			// sibling budgets (parkIfBlocked) are more than it needs.
+			dctx, dcancel := context.WithTimeout(o.baseCtx(), 15*time.Second)
 			delegateID, derr := o.lc.GetIssueDelegate(dctx, ev.IssueID)
 			dcancel()
 			switch {
@@ -659,13 +682,6 @@ func (o *Orchestrator) dispatch(ev linear.AgentEvent) {
 				o.logger.Warn("dispatch_delegate_lookup_failed",
 					"session", ev.SessionID, "issue", ev.IssueIdentifier, "err", derr)
 			case delegateID == o.botUserID:
-				// Prompted events carry the user's words in UserMessage, not
-				// PromptContext; without this fold the fresh run would start
-				// "(assigned, no explicit prompt)" and silently drop the
-				// reply (same fold-in dispatchRerun uses for its notes).
-				if ev.PromptContext == "" && ev.UserMessage != "" {
-					ev.PromptContext = ev.UserMessage
-				}
 				if unparsed {
 					o.logger.Warn("dispatch_stale_session_unparsed_envelope",
 						"session", ev.SessionID, "issue", ev.IssueIdentifier,
@@ -674,8 +690,15 @@ func (o *Orchestrator) dispatch(ev linear.AgentEvent) {
 				o.logger.Info("dispatch_stale_session_fresh_assign",
 					"session", ev.SessionID, "issue", ev.IssueIdentifier,
 					"action", ev.Action)
-				o.dispatchFreshAssign(ev)
+				o.dispatchFreshAssign(staleSessionTrigger(ev))
 				return
+			default:
+				// Distinguish a config-typo / stale-cache bot id from a
+				// genuinely foreign delegate — both reject, but only one
+				// is an operator problem.
+				o.logger.Info("dispatch_stale_session_delegate_mismatch",
+					"session", ev.SessionID, "issue", ev.IssueIdentifier,
+					"delegate", delegateID, "bot", o.botUserID)
 			}
 		}
 		o.logger.Info("dispatch_reject_no_task",
