@@ -125,6 +125,11 @@ type linearClientInterface interface {
 	GetWorkflowStates(ctx context.Context, teamID string) ([]linear.WorkflowState, error)
 	IssueUpdate(ctx context.Context, issueID, stateID string) error
 	GetIssueBlockers(ctx context.Context, issueID string) ([]linear.IssueBlocker, error)
+	// GetIssueDelegate backs the stale-session recovery path: when a
+	// mention/prompted arrives for an issue with no live task, the delegate
+	// check decides whether the delegation stands (delegate == bot) or the
+	// "assign first" rejection applies.
+	GetIssueDelegate(ctx context.Context, issueID string) (string, error)
 
 	// Verify loop (C4): enumerate a task's sub-issues, file follow-up gaps
 	// as sub-issues, and escalate to a human via a parent-issue comment.
@@ -153,6 +158,12 @@ type Orchestrator struct {
 	db     storeInterface
 	gh     ghProbe
 	logger *slog.Logger
+
+	// botUserID is admiral's own Linear user uuid, resolved at boot via
+	// discoverer.ResolveAdmiralUserID (config override → KV cache → viewer).
+	// Empty disables the stale-session delegate check (fail-closed: the
+	// "assign first" rejection applies everywhere).
+	botUserID string
 
 	// accounts resolves a repo's registered gh account (repos.gh_user) to a
 	// token. Tokens are read from the gh keyring on every call and never
@@ -256,6 +267,25 @@ type Orchestrator struct {
 func (o *Orchestrator) SetVerifyPickupRules(label string, stateTypes []string) {
 	o.verifyLabel = label
 	o.verifyStateTypes = stateTypes
+}
+
+// SetBotUserID wires the boot-resolved admiral Linear user uuid used by the
+// stale-session delegate check in dispatch. Empty (unresolved) keeps the
+// check disabled — fail-closed.
+func (o *Orchestrator) SetBotUserID(id string) {
+	o.botUserID = id
+}
+
+// staleSessionTrigger folds a prompted event's UserMessage into
+// PromptContext: buildPrompt reads only PromptContext, so without the fold
+// the user's thread reply never reaches the run prompt and the fresh run
+// starts "(assigned, no explicit prompt)" — silently ignoring exactly the
+// instruction the user retried with. Everything else passes through.
+func staleSessionTrigger(ev linear.AgentEvent) linear.AgentEvent {
+	if ev.PromptContext == "" && ev.UserMessage != "" {
+		ev.PromptContext = ev.UserMessage
+	}
+	return ev
 }
 
 func New(cfg *config.Autopilot, lc *linear.Client, db *store.Store, logger *slog.Logger) *Orchestrator {
@@ -622,6 +652,54 @@ func (o *Orchestrator) dispatch(ev linear.AgentEvent) {
 		if isDelegate {
 			o.dispatchFreshAssign(ev)
 			return
+		}
+		// Stale-session recovery: Linear does not open a new AgentSession
+		// when an issue with an existing (errored) session is re-delegated,
+		// and errored sessions have no UI close — so the only events that
+		// ever arrive are mentions/prompted retries, which the delegate-only
+		// rule above would reject forever. If the issue is delegated to
+		// admiral itself, the delegation stands; treat the event as the
+		// missing fresh assign. Everything else (lookup error, empty or
+		// foreign delegate, unresolved bot id) fails closed to the
+		// rejection below.
+		// Explicit /commands are not deadlock escape hatches: /status or
+		// /help on a task-less issue must not spin up a full claude run.
+		// /reset was already intercepted above; any other command keeps the
+		// pre-existing rejection behavior. stripLeadingHandle covers raw
+		// (pre-envelope) payloads where "@admiral /status" still carries the
+		// handle; envelope-extracted text has none.
+		_, _, isCommand := parseMentionCommand(stripLeadingHandle(text))
+		if o.botUserID != "" && !isCommand {
+			// 15s covers the client's transient retry budget (sleeps of
+			// 1+2+4s) with headroom; the round-trip sits on the synchronous
+			// rejection path of every stray task-less mention, so the 30s
+			// sibling budgets (parkIfBlocked) are more than it needs.
+			dctx, dcancel := context.WithTimeout(o.baseCtx(), 15*time.Second)
+			delegateID, derr := o.lc.GetIssueDelegate(dctx, ev.IssueID)
+			dcancel()
+			switch {
+			case derr != nil:
+				o.logger.Warn("dispatch_delegate_lookup_failed",
+					"session", ev.SessionID, "issue", ev.IssueIdentifier, "err", derr)
+			case delegateID == o.botUserID:
+				if unparsed {
+					o.logger.Warn("dispatch_stale_session_unparsed_envelope",
+						"session", ev.SessionID, "issue", ev.IssueIdentifier,
+						"hint", "PromptContext envelope failed to parse; starting the delegated task with the raw bundle — check for Linear format drift")
+				}
+				o.logger.Info("dispatch_stale_session_fresh_assign",
+					"session", ev.SessionID, "issue", ev.IssueIdentifier,
+					"action", ev.Action)
+				o.dispatchFreshAssign(staleSessionTrigger(ev))
+				return
+			default:
+				// Distinguish a config-typo / stale-cache bot id from a
+				// genuinely foreign delegate — both reject, but only one
+				// is an operator problem.
+				o.logger.Info("dispatch_stale_session_delegate_mismatch",
+					"session", ev.SessionID, "issue", ev.IssueIdentifier,
+					"delegate", delegateID, "bot", o.botUserID)
+			}
 		}
 		o.logger.Info("dispatch_reject_no_task",
 			"session", ev.SessionID, "issue", ev.IssueIdentifier)

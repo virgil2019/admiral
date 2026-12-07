@@ -21,6 +21,7 @@ import (
 
 	"github.com/georgehuang/admiral/internal/autopilot"
 	"github.com/georgehuang/admiral/internal/config"
+	"github.com/georgehuang/admiral/internal/discoverer"
 	ghpkg "github.com/georgehuang/admiral/internal/github"
 	"github.com/georgehuang/admiral/internal/linear"
 	"github.com/georgehuang/admiral/internal/store"
@@ -99,6 +100,24 @@ func main() {
 		logger.Info("linear_token_refresh_enabled")
 	}
 	orch := autopilot.New(&cfg.Autopilot, lc, db, logger)
+	// Resolve admiral's own Linear user uuid for the stale-session delegate
+	// check: a mention/prompted event on an issue delegated to admiral itself
+	// is treated as the fresh assign Linear never delivered (errored sessions
+	// never re-delegate). Same precedence as the discoverer: config override
+	// → KV cache → viewer { id } with retry. Note the KV cache key is shared
+	// with the discoverer (discoverer.admiral_user_id) — this assumes both
+	// binaries use the same Linear API token, as in the standard co-deployed
+	// setup; a split-token deployment must set discoverer.admiral_user_id
+	// explicitly instead of relying on the cache. Fatal on failure — every
+	// webhook path needs Linear anyway, and silently running with the check
+	// disabled re-arms the deadlock this exists to fix.
+	botUserID, err := discoverer.ResolveAdmiralUserID(
+		context.Background(), cfg.Discoverer.AdmiralUserID, lc, db, logger)
+	if err != nil {
+		logger.Error("bot_user_id_resolve_failed", "err", err)
+		os.Exit(1)
+	}
+	orch.SetBotUserID(botUserID)
 	// Plumb the discoverer's pickup gates into the verify loop so the
 	// follow-up sub-issues it files are auto-picked and re-shipped — single
 	// source of truth with the discoverer, no drift. LoadPickupRules applies

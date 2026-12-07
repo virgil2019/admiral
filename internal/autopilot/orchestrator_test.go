@@ -409,6 +409,10 @@ type mockLinearClient struct {
 	IssueBlockers    []linear.IssueBlocker
 	IssueBlockersErr error
 
+	// GetIssueDelegate override (stale-session recovery)
+	DelegateByIssue     map[string]string
+	GetIssueDelegateErr error
+
 	// Verify loop (C4) overrides.
 	SubIssues         []linear.SubIssue
 	SubIssuesErr      error
@@ -498,6 +502,13 @@ func (m *mockLinearClient) IssueUpdate(ctx context.Context, issueID, stateID str
 
 func (m *mockLinearClient) GetIssueBlockers(_ context.Context, _ string) ([]linear.IssueBlocker, error) {
 	return m.IssueBlockers, m.IssueBlockersErr
+}
+
+func (m *mockLinearClient) GetIssueDelegate(_ context.Context, issueID string) (string, error) {
+	if m.GetIssueDelegateErr != nil {
+		return "", m.GetIssueDelegateErr
+	}
+	return m.DelegateByIssue[issueID], nil
 }
 
 func (m *mockLinearClient) GetSubIssues(_ context.Context, parentID string) ([]linear.SubIssue, error) {
@@ -3351,6 +3362,236 @@ func TestDispatch_FirstTimeMention_RequestsAssign(t *testing.T) {
 	ms.mu.Unlock()
 	if len(updates) != 0 {
 		t.Errorf("first-time mention rejection must not write autopilot_jobs; got %v", updates)
+	}
+}
+
+// TestDispatch_StaleSessionMention_DelegatedToBot_FreshAssigns covers the
+// stale-errored-session deadlock: Linear never opens a new AgentSession when
+// an issue whose (issue, agent) session errored is re-delegated, so the only
+// events that arrive are mention/prompted retries. When the issue's delegate
+// is admiral itself, the delegation stands and the event must fresh-assign
+// instead of rejecting with assignFirstHelp.
+func TestDispatch_StaleSessionMention_DelegatedToBot_FreshAssigns(t *testing.T) {
+	mlc := &mockLinearClient{
+		GetIssueErr:     fmt.Errorf("synthetic short-circuit"), // halt flow right after claim
+		DelegateByIssue: map[string]string{"issue-stale": "bot-user-1"},
+	}
+	ms := &mockStore{}
+	o := newTestOrchestrator(t, ms, mlc, &fakeGhProbe{})
+	o.botUserID = "bot-user-1"
+	ev := linear.AgentEvent{
+		SessionID:       "sess-stale",
+		IssueID:         "issue-stale",
+		IssueIdentifier: "STALE-1",
+		Action:          linear.ActionCreated,
+		SourceCommentID: "comment-stale", // non-empty → @mention, not delegate
+		PromptContext:   "@admiral please look at this",
+	}
+
+	o.HandleAgentEvent(ev)
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if len(ms.ClaimedSnapshot()) > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := ms.ClaimedSnapshot(); len(got) != 1 || got[0] != "sess-stale" {
+		t.Errorf("delegated-issue mention should fresh-assign (claim the session); got %v", got)
+	}
+	body := mlc.GetPostedBody()
+	if strings.Contains(body, "Issue not assigned to admiral") {
+		t.Errorf("delegated-issue mention must not be rejected with assign-first; got: %s", body)
+	}
+}
+
+// TestDispatch_StaleSessionPrompted_DelegatedToBot_FreshAssigns mirrors the
+// mention case for a prompted (thread) event: the webhook retry of the
+// original session's comment lands on an issue delegated to admiral with no
+// live task — it must claim, not reject.
+func TestDispatch_StaleSessionPrompted_DelegatedToBot_FreshAssigns(t *testing.T) {
+	mlc := &mockLinearClient{
+		GetIssueErr:     fmt.Errorf("synthetic short-circuit"),
+		DelegateByIssue: map[string]string{"issue-stale-p": "bot-user-1"},
+	}
+	ms := &mockStore{}
+	o := newTestOrchestrator(t, ms, mlc, &fakeGhProbe{})
+	o.botUserID = "bot-user-1"
+	ev := linear.AgentEvent{
+		SessionID:       "sess-stale-p",
+		IssueID:         "issue-stale-p",
+		IssueIdentifier: "STALE-P-1",
+		Action:          linear.ActionPrompted,
+		UserMessage:     "@admiral any progress?",
+	}
+
+	o.HandleAgentEvent(ev)
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if len(ms.ClaimedSnapshot()) > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := ms.ClaimedSnapshot(); len(got) != 1 || got[0] != "sess-stale-p" {
+		t.Errorf("delegated-issue prompted event should fresh-assign; got %v", got)
+	}
+	if strings.Contains(mlc.GetPostedBody(), "Issue not assigned to admiral") {
+		t.Errorf("delegated-issue prompted event must not be rejected with assign-first; got: %s", mlc.GetPostedBody())
+	}
+}
+
+// TestDispatch_StaleSessionMention_DelegateForeignOrEmpty_Rejects verifies
+// fail-closed semantics: a mention on a task-less issue whose delegate is
+// empty or belongs to someone else keeps the existing "assign first"
+// rejection and claims nothing.
+func TestDispatch_StaleSessionMention_DelegateForeignOrEmpty_Rejects(t *testing.T) {
+	cases := []struct {
+		name     string
+		delegate string
+	}{
+		{"undelegated", ""},
+		{"foreign delegate", "human-user-7"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mlc := &mockLinearClient{
+				DelegateByIssue: map[string]string{"issue-stray": tc.delegate},
+			}
+			ms := &mockStore{}
+			o := newTestOrchestrator(t, ms, mlc, &fakeGhProbe{})
+			o.botUserID = "bot-user-1"
+			ev := linear.AgentEvent{
+				SessionID:       "sess-stray-d",
+				IssueID:         "issue-stray",
+				IssueIdentifier: "STRAY-D-1",
+				Action:          linear.ActionCreated,
+				SourceCommentID: "comment-stray-d",
+				PromptContext:   "@admiral please look at this",
+			}
+
+			o.HandleAgentEvent(ev)
+
+			if !strings.Contains(mlc.GetPostedBody(), "Issue not assigned to admiral") {
+				t.Errorf("delegate=%q: expected assign-first reply, got: %s", tc.delegate, mlc.GetPostedBody())
+			}
+			if got := ms.ClaimedSnapshot(); len(got) != 0 {
+				t.Errorf("delegate=%q: must not claim; got %v", tc.delegate, got)
+			}
+		})
+	}
+}
+
+// TestDispatch_StaleSessionMention_DelegateLookupError_Rejects verifies the
+// fail-closed path: a delegate lookup failure must not start a run — it
+// falls through to the existing rejection.
+func TestDispatch_StaleSessionMention_DelegateLookupError_Rejects(t *testing.T) {
+	mlc := &mockLinearClient{
+		GetIssueDelegateErr: fmt.Errorf("linear unavailable"),
+	}
+	ms := &mockStore{}
+	o := newTestOrchestrator(t, ms, mlc, &fakeGhProbe{})
+	o.botUserID = "bot-user-1"
+	ev := linear.AgentEvent{
+		SessionID:       "sess-err-d",
+		IssueID:         "issue-stray",
+		IssueIdentifier: "STRAY-E-1",
+		Action:          linear.ActionCreated,
+		SourceCommentID: "comment-err-d",
+		PromptContext:   "@admiral please look at this",
+	}
+
+	o.HandleAgentEvent(ev)
+
+	if !strings.Contains(mlc.GetPostedBody(), "Issue not assigned to admiral") {
+		t.Errorf("lookup failure: expected assign-first reply, got: %s", mlc.GetPostedBody())
+	}
+	if got := ms.ClaimedSnapshot(); len(got) != 0 {
+		t.Errorf("lookup failure: must not claim; got %v", got)
+	}
+}
+
+// TestDispatch_StaleSessionMention_BotIDUnset_Rejects verifies the disabled
+// state: with no bot identity resolved at boot, the delegate check must not
+// fire even when the delegate happens to match — the rejection stays.
+func TestDispatch_StaleSessionMention_BotIDUnset_Rejects(t *testing.T) {
+	mlc := &mockLinearClient{
+		DelegateByIssue: map[string]string{"issue-stray": "bot-user-1"},
+	}
+	ms := &mockStore{}
+	o := newTestOrchestrator(t, ms, mlc, &fakeGhProbe{})
+	// o.botUserID deliberately left empty — boot resolution failed path.
+	ev := linear.AgentEvent{
+		SessionID:       "sess-nobot",
+		IssueID:         "issue-stray",
+		IssueIdentifier: "STRAY-N-1",
+		Action:          linear.ActionCreated,
+		SourceCommentID: "comment-nobot",
+		PromptContext:   "@admiral please look at this",
+	}
+
+	o.HandleAgentEvent(ev)
+
+	if !strings.Contains(mlc.GetPostedBody(), "Issue not assigned to admiral") {
+		t.Errorf("bot id unset: expected assign-first reply, got: %s", mlc.GetPostedBody())
+	}
+	if got := ms.ClaimedSnapshot(); len(got) != 0 {
+		t.Errorf("bot id unset: must not claim; got %v", got)
+	}
+}
+
+// TestDispatch_StaleSessionCommand_RejectNotRun guards the rescue against
+// slash commands: "/status" or "/help" on a task-less delegated issue must
+// keep the existing rejection, not start a full claude run.
+func TestDispatch_StaleSessionCommand_RejectNotRun(t *testing.T) {
+	mlc := &mockLinearClient{
+		DelegateByIssue: map[string]string{"issue-cmd": "bot-user-1"},
+	}
+	ms := &mockStore{}
+	o := newTestOrchestrator(t, ms, mlc, &fakeGhProbe{})
+	o.botUserID = "bot-user-1"
+	ev := linear.AgentEvent{
+		SessionID:       "sess-cmd",
+		IssueID:         "issue-cmd",
+		IssueIdentifier: "CMD-1",
+		Action:          linear.ActionCreated,
+		SourceCommentID: "comment-cmd",
+		PromptContext:   "@admiral /status",
+	}
+
+	o.HandleAgentEvent(ev)
+
+	if got := ms.ClaimedSnapshot(); len(got) != 0 {
+		t.Errorf("command mention must not claim a run; got %v", got)
+	}
+	body := mlc.GetPostedBody()
+	if !strings.Contains(body, "Issue not assigned to admiral") && !strings.Contains(body, "/status") {
+		t.Errorf("command mention must be rejected (assign-first or command help), got: %s", body)
+	}
+	if strings.Contains(body, "processing") {
+		t.Errorf("command mention must not be treated as a live-task command; got: %s", body)
+	}
+}
+
+// TestStaleSessionTrigger_FoldsPromptedUserMessage pins the UserMessage →
+// PromptContext fold: buildPrompt reads only PromptContext, so removing the
+// fold silently drops the user's thread reply from the run prompt.
+func TestStaleSessionTrigger_FoldsPromptedUserMessage(t *testing.T) {
+	prompted := linear.AgentEvent{PromptContext: "", UserMessage: "target the API tests only"}
+	if got := staleSessionTrigger(prompted); got.PromptContext != "target the API tests only" {
+		t.Errorf("prompted fold: PromptContext = %q, want the user's reply", got.PromptContext)
+	}
+
+	mention := linear.AgentEvent{PromptContext: "delegate prompt", UserMessage: "thread noise"}
+	if got := staleSessionTrigger(mention); got.PromptContext != "delegate prompt" {
+		t.Errorf("mention passthrough: PromptContext = %q, want unchanged", got.PromptContext)
+	}
+
+	empty := linear.AgentEvent{PromptContext: "", UserMessage: ""}
+	if got := staleSessionTrigger(empty); got.PromptContext != "" {
+		t.Errorf("empty passthrough: PromptContext = %q, want empty", got.PromptContext)
 	}
 }
 

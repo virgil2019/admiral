@@ -327,6 +327,37 @@ func (c *Client) GetIssue(ctx context.Context, id string) (*Issue, error) {
 	return out, nil
 }
 
+const issueDelegateQuery = `query IssueDelegate($id: String!) {
+  issue(id: $id) {
+    delegate { id }
+  }
+}`
+
+// GetIssueDelegate returns the Linear user id the issue is delegated to,
+// or "" when the issue has no delegate. Used by autopilot's stale-session
+// recovery: a mention/prompted event on an issue delegated to admiral
+// itself means the delegation stands even though no live AgentSession
+// ever reached us.
+func (c *Client) GetIssueDelegate(ctx context.Context, issueID string) (string, error) {
+	var data struct {
+		Issue *struct {
+			Delegate *struct {
+				ID string `json:"id"`
+			} `json:"delegate"`
+		} `json:"issue"`
+	}
+	if err := c.do(ctx, graphQLRequest{
+		Query:     issueDelegateQuery,
+		Variables: map[string]any{"id": issueID},
+	}, &data); err != nil {
+		return "", err
+	}
+	if data.Issue == nil || data.Issue.Delegate == nil {
+		return "", nil
+	}
+	return data.Issue.Delegate.ID, nil
+}
+
 // AgentActivityType is the discriminator for the AgentActivityContent input.
 // Linear's schema names: "thought" (italic, ephemeral-friendly), "action"
 // (with action+parameter+optional result), "response" (the agent's answer
