@@ -4019,19 +4019,81 @@ func ghCreateWithRetry(ctx context.Context, gh ghRunner, delays []time.Duration,
 //   - "already exists" → looks up the existing PR with `gh pr list` and
 //     returns its URL. If the lookup fails, the original create error is
 //     surfaced as fatal.
+//
+// buildAutopilotPRBody composes the autopilot PR body: a leading `Closes`
+// line so merging the PR auto-moves the Linear issue to Done (a bare link
+// does not), the run provenance line, and the truncated issue description.
+func buildAutopilotPRBody(issue *linear.Issue) string {
+	return fmt.Sprintf("Closes %s\n\nAutopilot run for %s — %s\n\n%s",
+		issue.Identifier, issue.Identifier, issue.URL, truncate(issue.Description, 4000))
+}
+
+// ensureClosesLine returns body with a leading `Closes <identifier>` line
+// unless it already closes/fixes/resolves that identifier somewhere —
+// GitHub's auto-close matches the keyword + id pair, so a second line would
+// only add noise. Case-insensitive on the keyword; the identifier is Linear's
+// canonical uppercase form (e.g. GEO-504), never the UUID.
+func ensureClosesLine(body, identifier string) string {
+	if identifier == "" {
+		return body
+	}
+	lower := strings.ToLower(body)
+	idLower := strings.ToLower(identifier)
+	for _, kw := range [...]string{"closes " + idLower, "fixes " + idLower, "resolves " + idLower} {
+		if strings.Contains(lower, kw) {
+			return body
+		}
+	}
+	return "Closes " + identifier + "\n\n" + body
+}
+
+// patchPRBodyCloses makes sure an existing PR's body carries the
+// `Closes <IDENTIFIER>` auto-close line: Claude-authored bodies and PRs
+// recovered from an already-exists race lack it, and ensurePR's old
+// existing-PR branch returned the URL without touching the body — the
+// issue then never moves to Done when the PR merges. Best-effort: a failed
+// edit logs a warning and returns, since the code deliverable exists and
+// only the auto-close link is missing.
+func (f *flow) patchPRBodyCloses(issue *linear.Issue, prURL string) {
+	env, err := f.ghEnv(f.ctx)
+	if err != nil {
+		f.o.logger.Warn("pr_body_patch_env_failed", "err", err, "pr", prURL)
+		return
+	}
+	gh := func(ctx context.Context, args ...string) (string, error) {
+		return captureCmdEnv(ctx, f.worktreePath, env, f.o.cfg.GhBin, args...)
+	}
+	out, err := ghReadWithRetry(f.ctx, gh, ghReadDelays,
+		"pr", "view", extractPRNumber(prURL), "--json", "body", "--jq", ".body")
+	if err != nil {
+		f.o.logger.Warn("pr_body_patch_view_failed", "err", err, "pr", prURL)
+		return
+	}
+	current := strings.TrimSpace(out)
+	newBody := ensureClosesLine(current, issue.Identifier)
+	if newBody == current {
+		return
+	}
+	if _, err := gh(f.ctx, "pr", "edit", extractPRNumber(prURL), "--body", newBody); err != nil {
+		f.o.logger.Warn("pr_body_patch_edit_failed", "err", err, "pr", prURL)
+		return
+	}
+	f.o.logger.Info("pr_body_closes_added", "pr", prURL, "issue", issue.Identifier)
+}
+
 func (f *flow) ensurePR(issue *linear.Issue) (string, error) {
 	url, err := f.lookupPR()
 	if err != nil {
 		return "", err
 	}
 	if url != "" {
+		f.patchPRBodyCloses(issue, url)
 		return url, nil
 	}
 	if err := runCmd(f.ctx, f.worktreePath, "git", "push", "-u", "origin", f.branch); err != nil {
 		return "", fmt.Errorf("git push: %w", err)
 	}
-	body := fmt.Sprintf("Autopilot run for %s — %s\n\n%s",
-		issue.Identifier, issue.URL, truncate(issue.Description, 4000))
+	body := buildAutopilotPRBody(issue)
 	env, err := f.ghEnv(f.ctx)
 	if err != nil {
 		return "", fmt.Errorf("resolve gh account %q: %w", f.ghUser, err)
@@ -4052,6 +4114,7 @@ func (f *flow) ensurePR(issue *linear.Issue) (string, error) {
 			return "", errPRNoCommits
 		case ghCreateAlreadyExists:
 			if url2, lerr := f.lookupPR(); lerr == nil && url2 != "" {
+				f.patchPRBodyCloses(issue, url2)
 				return url2, nil
 			}
 			return "", fmt.Errorf("gh pr create reported already-exists but lookupPR could not recover URL: %w (output: %s)", err, truncate(out, 400))
@@ -4595,7 +4658,10 @@ func (f *flow) addInconsistencyFooter(ctx context.Context) error {
 		return err
 	}
 	currentBody := strings.TrimSpace(out)
-	newBody := currentBody + footer
+	// Route through ensureClosesLine so the footer path can never produce a
+	// body without the auto-close line (e.g. a Claude-authored PR whose
+	// patch in ensurePR failed earlier).
+	newBody := ensureClosesLine(currentBody, f.ev.IssueIdentifier) + footer
 
 	_, err = captureCmdEnv(ctx, f.repoDir, env, f.o.cfg.GhBin, "pr", "edit", extractPRNumber(f.prURL), "--body", newBody)
 	if err != nil {
