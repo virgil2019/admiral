@@ -1538,6 +1538,14 @@ func TestBuildAutopilotPRBody_IncludesClosesIdentifier(t *testing.T) {
 	if !strings.Contains(body, issue.Description) {
 		t.Errorf("body must keep the description; got:\n%s", body)
 	}
+
+	empty := buildAutopilotPRBody(&linear.Issue{ID: "uuid-only"})
+	if strings.Contains(empty, "Closes") {
+		t.Errorf("identifier-less issue must skip the Closes line; got:\n%s", empty)
+	}
+	if !strings.HasPrefix(empty, "Autopilot run for") {
+		t.Errorf("identifier-less issue must keep the provenance line; got:\n%s", empty)
+	}
 }
 
 // TestEnsureClosesLine_Idempotent covers the idempotency contract shared by
@@ -1558,6 +1566,9 @@ func TestEnsureClosesLine_Idempotent(t *testing.T) {
 		{"mid-body closes", original + "\n\nCloses " + id + " there", ""},
 		{"already fixes", "Fixes " + id + "\n\n" + original, ""},
 		{"already resolves lowercase", "this resolves " + id + " downstream\n\n" + original, ""},
+		{"already fixed past tense", "Fixed " + id + " last week.\n\n" + original, ""},
+		{"already closed", "Closed " + id + " yesterday.\n\n" + original, ""},
+		{"suffix word boundary", "Closes " + id + "notes\n\n" + original, "Closes " + id + "\n\nCloses " + id + "notes\n\n" + original},
 		{"different identifier", "Closes GEO-1\n\n" + original, "Closes " + id + "\n\nCloses GEO-1\n\n" + original},
 	}
 	for _, tc := range cases {
@@ -1575,6 +1586,15 @@ func TestEnsureClosesLine_Idempotent(t *testing.T) {
 
 	if got := ensureClosesLine(original, ""); got != original {
 		t.Errorf("empty identifier must pass body through unchanged; got %q", got)
+	}
+
+	// Word boundary: GEO-50 is a prefix of GEO-504 — a body that says
+	// "Fixes GEO-504" must NOT satisfy the check for GEO-50, or GEO-50
+	// silently never auto-closes (the exact failure this function exists
+	// to prevent).
+	body50 := "Fixes GEO-504 (sub-issue)\n\n" + original
+	if got := ensureClosesLine(body50, "GEO-50"); !strings.HasPrefix(got, "Closes GEO-50\n") {
+		t.Errorf("prefix identifier must still get its own Closes line; got:\n%s", got)
 	}
 }
 

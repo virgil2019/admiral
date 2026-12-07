@@ -29,6 +29,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -4010,39 +4011,41 @@ func ghCreateWithRetry(ctx context.Context, gh ghRunner, delays []time.Duration,
 	return out, err
 }
 
-// ensurePR returns the URL of an open PR with HEAD = the working branch.
-// If claude already opened one, we use that. Otherwise fall back to
-// `gh pr create`. Two benign failure modes from `gh pr create` are
-// translated into soft outcomes:
-//   - "No commits between" → returns ("", errPRNoCommits) sentinel; caller
-//     marks the job DONE with no PR URL.
-//   - "already exists" → looks up the existing PR with `gh pr list` and
-//     returns its URL. If the lookup fails, the original create error is
-//     surfaced as fatal.
-//
 // buildAutopilotPRBody composes the autopilot PR body: a leading `Closes`
 // line so merging the PR auto-moves the Linear issue to Done (a bare link
 // does not), the run provenance line, and the truncated issue description.
+// An issue without an Identifier skips the Closes line entirely — a
+// dangling "Closes" keyword with no id would be noise, and the UUID is not
+// a valid auto-close reference.
 func buildAutopilotPRBody(issue *linear.Issue) string {
-	return fmt.Sprintf("Closes %s\n\nAutopilot run for %s — %s\n\n%s",
-		issue.Identifier, issue.Identifier, issue.URL, truncate(issue.Description, 4000))
+	provenance := fmt.Sprintf("Autopilot run for %s — %s\n\n%s",
+		issue.Identifier, issue.URL, truncate(issue.Description, 4000))
+	if issue.Identifier == "" {
+		return provenance
+	}
+	return "Closes " + issue.Identifier + "\n\n" + provenance
 }
 
 // ensureClosesLine returns body with a leading `Closes <identifier>` line
-// unless it already closes/fixes/resolves that identifier somewhere —
-// GitHub's auto-close matches the keyword + id pair, so a second line would
-// only add noise. Case-insensitive on the keyword; the identifier is Linear's
-// canonical uppercase form (e.g. GEO-504), never the UUID.
+// unless it already references that identifier with any GitHub closing
+// keyword (close/closes/closed, fix/fixes/fixed, resolve/resolves/resolved,
+// case-insensitive). The trailing word boundary matters: without it,
+// "Fixes GEO-504" satisfies a check for GEO-50 and the line never gets
+// added — the same silent no-auto-close failure this exists to prevent.
+// The identifier is Linear's canonical form (e.g. GEO-504), never the UUID.
 func ensureClosesLine(body, identifier string) string {
 	if identifier == "" {
 		return body
 	}
-	lower := strings.ToLower(body)
-	idLower := strings.ToLower(identifier)
-	for _, kw := range [...]string{"closes " + idLower, "fixes " + idLower, "resolves " + idLower} {
-		if strings.Contains(lower, kw) {
-			return body
-		}
+	re, err := regexp.Compile(`(?i)\b(?:close[sd]?|fix(?:ed|es)?|resolve[sd]?)\s+` + regexp.QuoteMeta(identifier) + `\b`)
+	if err != nil {
+		// Unreachable for sane identifiers (QuoteMeta); fail open toward
+		// adding the line only if the body clearly mentions nothing —
+		// simplest safe behavior is passthrough.
+		return body
+	}
+	if re.MatchString(body) {
+		return body
 	}
 	return "Closes " + identifier + "\n\n" + body
 }
@@ -4081,6 +4084,18 @@ func (f *flow) patchPRBodyCloses(issue *linear.Issue, prURL string) {
 	f.o.logger.Info("pr_body_closes_added", "pr", prURL, "issue", issue.Identifier)
 }
 
+// ensurePR returns the URL of an open PR with HEAD = the working branch.
+// If claude already opened one, we use that. Otherwise fall back to
+// `gh pr create`. Two benign failure modes from `gh pr create` are
+// translated into soft outcomes:
+//   - "No commits between" → returns ("", errPRNoCommits) sentinel; caller
+//     marks the job DONE with no PR URL.
+//   - "already exists" → looks up the existing PR with `gh pr list` and
+//     returns its URL. If the lookup fails, the original create error is
+//     surfaced as fatal.
+//
+// Both outcomes route through patchPRBodyCloses so the PR body always ends
+// up with the `Closes <IDENTIFIER>` auto-close line.
 func (f *flow) ensurePR(issue *linear.Issue) (string, error) {
 	url, err := f.lookupPR()
 	if err != nil {
