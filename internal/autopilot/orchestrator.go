@@ -651,7 +651,7 @@ func (o *Orchestrator) dispatch(ev linear.AgentEvent) {
 		// foreign delegate, unresolved bot id) fails closed to the
 		// rejection below.
 		if o.botUserID != "" {
-			dctx, dcancel := context.WithTimeout(o.baseCtx(), 30*time.Second)
+			dctx, dcancel := context.WithTimeout(o.baseCtx(), 5*time.Second)
 			delegateID, derr := o.lc.GetIssueDelegate(dctx, ev.IssueID)
 			dcancel()
 			switch {
@@ -659,6 +659,18 @@ func (o *Orchestrator) dispatch(ev linear.AgentEvent) {
 				o.logger.Warn("dispatch_delegate_lookup_failed",
 					"session", ev.SessionID, "issue", ev.IssueIdentifier, "err", derr)
 			case delegateID == o.botUserID:
+				// Prompted events carry the user's words in UserMessage, not
+				// PromptContext; without this fold the fresh run would start
+				// "(assigned, no explicit prompt)" and silently drop the
+				// reply (same fold-in dispatchRerun uses for its notes).
+				if ev.PromptContext == "" && ev.UserMessage != "" {
+					ev.PromptContext = ev.UserMessage
+				}
+				if unparsed {
+					o.logger.Warn("dispatch_stale_session_unparsed_envelope",
+						"session", ev.SessionID, "issue", ev.IssueIdentifier,
+						"hint", "PromptContext envelope failed to parse; starting the delegated task with the raw bundle — check for Linear format drift")
+				}
 				o.logger.Info("dispatch_stale_session_fresh_assign",
 					"session", ev.SessionID, "issue", ev.IssueIdentifier,
 					"action", ev.Action)

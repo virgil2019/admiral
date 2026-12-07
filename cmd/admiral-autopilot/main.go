@@ -104,9 +104,13 @@ func main() {
 	// check: a mention/prompted event on an issue delegated to admiral itself
 	// is treated as the fresh assign Linear never delivered (errored sessions
 	// never re-delegate). Same precedence as the discoverer: config override
-	// → KV cache → viewer { id } with retry. Fatal on failure — every webhook
-	// path needs Linear anyway, and silently running with the check disabled
-	// re-arms the deadlock this exists to fix.
+	// → KV cache → viewer { id } with retry. Note the KV cache key is shared
+	// with the discoverer (discoverer.admiral_user_id) — this assumes both
+	// binaries use the same Linear API token, as in the standard co-deployed
+	// setup; a split-token deployment must set discoverer.admiral_user_id
+	// explicitly instead of relying on the cache. Fatal on failure — every
+	// webhook path needs Linear anyway, and silently running with the check
+	// disabled re-arms the deadlock this exists to fix.
 	botUserID, err := discoverer.ResolveAdmiralUserID(
 		context.Background(), cfg.Discoverer.AdmiralUserID, lc, db, logger)
 	if err != nil {
