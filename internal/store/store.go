@@ -1411,14 +1411,28 @@ func (s *Store) IncrementAutoResumeCount(issueID string, attemptN int) (int, err
 // reconciler mounts watchers for these on boot and on a ticker — daemon
 // restarts and crash windows otherwise leave the PR unwatched, and CI
 // failures during those gaps were silently lost. DONE_MERGED is excluded:
-// a merged PR has no CI to watch.
+// a merged PR has no CI to watch. PRs observed merged (by the watcher or
+// the reconciler) are excluded via the kv ci_watch_stop marker regardless
+// of auto_pick_enabled, where DONE_MERGED is never written. linear_done
+// markers are deliberately NOT excluded here: the reconciler must keep
+// seeing those rows so it can re-check the Linear issue and clear the
+// marker when the issue leaves the terminal state (reopen) — excluding
+// them would make the exclusion permanent and silent. Consequences for
+// the other consumers: DailyReportStats' OpenPRs counts PRs admiral would
+// watch (open PRs of resolved issues included); review compensation skips
+// only merged PRs' rows.
 func (s *Store) ListWatchableCITasks() ([]AdmiralTask, error) {
 	rows, err := s.DB.Query(`
-		SELECT issue_id, COALESCE(issue_identifier,''), state,
+		SELECT issue_id, COALESCE(issue_identifier,''), state, attempt_n,
 		       COALESCE(pr_url,''), COALESCE(last_event_session_id,'')
 		  FROM admiral_tasks
 		 WHERE COALESCE(pr_url,'') != ''
-		   AND state IN (?, ?)`,
+		   AND state IN (?, ?)
+		   AND NOT EXISTS (
+		       SELECT 1 FROM kv
+		        WHERE key = 'ci_watch_stop:' || pr_url
+		          AND value = 'merged'
+		   )`,
 		JobStateDone, JobStateDoneThreadInconsistent)
 	if err != nil {
 		return nil, err
@@ -1427,7 +1441,7 @@ func (s *Store) ListWatchableCITasks() ([]AdmiralTask, error) {
 	var out []AdmiralTask
 	for rows.Next() {
 		var t AdmiralTask
-		if err := rows.Scan(&t.IssueID, &t.IssueIdentifier, &t.State,
+		if err := rows.Scan(&t.IssueID, &t.IssueIdentifier, &t.State, &t.AttemptN,
 			&t.PRURL, &t.LastEventSessionID); err != nil {
 			return nil, err
 		}

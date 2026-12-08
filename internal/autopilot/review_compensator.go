@@ -67,7 +67,7 @@ func (o *Orchestrator) compensateReviews() {
 		return
 	}
 	for _, row := range rows {
-		repo, ok := o.resolveRepoForRow(row)
+		repo, _, ok := o.resolveRepoForRow(row)
 		if !ok {
 			continue
 		}

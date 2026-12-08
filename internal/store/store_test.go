@@ -990,6 +990,95 @@ func TestListWatchableCITasks(t *testing.T) {
 	}
 }
 
+// TestListWatchableCITasks_ExcludesStopMarkers: a row whose PR was observed
+// merged (by the watcher or the reconciler) is excluded via the kv
+// ci_watch_stop marker = 'merged', regardless of auto_pick_enabled (where
+// DONE_MERGED is never written). linear_done markers are deliberately NOT
+// excluded: the reconciler must keep seeing those rows to re-check the
+// issue and clear the marker on reopen.
+func TestListWatchableCITasks_ExcludesStopMarkers(t *testing.T) {
+	s := newTestStore(t)
+	prMerged := "https://github.com/x/y/pull/10"
+	prLinear := "https://github.com/x/y/pull/11"
+	prLive := "https://github.com/x/y/pull/12"
+	for _, r := range []struct{ issue, pr string }{
+		{"issue-stop-merged", prMerged},
+		{"issue-stop-linear", prLinear},
+		{"issue-live", prLive},
+	} {
+		if _, err := s.ClaimAdmiralTask(r.issue, "GEO-"+r.issue, "s-"+r.issue); err != nil {
+			t.Fatalf("claim %s: %v", r.issue, err)
+		}
+		if err := s.UpdateAdmiralTask(r.issue, func(t *AdmiralTask) {
+			t.State = JobStateDone
+			t.PRURL = r.pr
+		}); err != nil {
+			t.Fatalf("update %s: %v", r.issue, err)
+		}
+	}
+	if err := s.KVSet("ci_watch_stop:"+prMerged, "merged"); err != nil {
+		t.Fatalf("kv set merged marker: %v", err)
+	}
+	if err := s.KVSet("ci_watch_stop:"+prLinear, "linear_done"); err != nil {
+		t.Fatalf("kv set linear marker: %v", err)
+	}
+
+	got, err := s.ListWatchableCITasks()
+	if err != nil {
+		t.Fatalf("ListWatchableCITasks: %v", err)
+	}
+	ids := map[string]bool{}
+	for _, r := range got {
+		ids[r.IssueID] = true
+	}
+	if len(got) != 2 || !ids["issue-stop-linear"] || !ids["issue-live"] {
+		t.Fatalf("want the linear_done-marked row (reconciler re-checks it) and the unmarked row, got %v", ids)
+	}
+	if ids["issue-stop-merged"] {
+		t.Fatalf("merged marker must exclude the row")
+	}
+
+	// Removing the merged marker makes the row watchable again (e.g. admin
+	// resetting a task clears its evidence).
+	if err := s.KVSet("ci_watch_stop:"+prMerged, ""); err != nil {
+		t.Fatalf("kv clear: %v", err)
+	}
+	got, err = s.ListWatchableCITasks()
+	if err != nil {
+		t.Fatalf("ListWatchableCITasks after clear: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("cleared marker must restore watchability; got %d rows", len(got))
+	}
+}
+
+// TestKV_PersistsAcrossReopen: the kv backing the CI-watch stop markers and
+// report dedup survives a full store close/reopen (daemon restart).
+func TestKV_PersistsAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "kv.db")
+	s1, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := s1.KVSet("ci_watch_report:https://github.com/x/y/pull/7", "sha-abc|green"); err != nil {
+		t.Fatalf("kv set: %v", err)
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer s2.Close()
+	got, err := s2.KVGet("ci_watch_report:https://github.com/x/y/pull/7")
+	if err != nil || got != "sha-abc|green" {
+		t.Fatalf("kv after reopen = %q (err %v), want sha-abc|green", got, err)
+	}
+}
+
 // The daily report aggregates exactly the teammate's last-24h activity:
 // runs started, PRs merged, GitHub fix events processed, currently-open
 // PRs, and tasks escalated to human (FAILED).

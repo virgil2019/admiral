@@ -66,6 +66,11 @@ type storeInterface interface {
 	HasAnyAutopilotJobForIssue(issueID string) (bool, error)
 
 	GetAdmiralTaskByIssue(issueID string) (*store.AdmiralTask, error)
+	// KVGet / KVSet back the CI-watch stop markers (ci_watch_stop:<pr_url>)
+	// and per-PR report dedup (ci_watch_report:<pr_url>) — sqlite-backed,
+	// so both survive daemon restarts.
+	KVGet(key string) (string, error)
+	KVSet(key, value string) error
 	// Shutdown/reconcile: mark rows interrupted and enumerate in-flight rows
 	// so the reconciler can spot ones no live run owns.
 	MarkInterruptedTasks(reason string) (int, error)
@@ -795,6 +800,9 @@ type ciWatcherInterface interface {
 	WatchPR(ctx context.Context, prURL, repoDir, sessionID, issueID, ghUser string)
 	Watching(prURL string) bool
 	SetFixRound(fn func(ctx context.Context, task *store.AdmiralTask, failure string) error)
+	// FetchPRState backs the reconciler's terminal-PR gate (merged → stop
+	// marker without mounting; closed → skip, reopenable).
+	FetchPRState(ctx context.Context, repoDir string, prNumber int, ghUser string) string
 }
 
 // ciWatchReconcileInterval bounds how long an unwatched PR can sit without
@@ -836,9 +844,54 @@ func (o *Orchestrator) reconcileCIWatchers() {
 		if o.ciWatcher == nil || o.ciWatcher.Watching(row.PRURL) {
 			continue
 		}
-		repo, ok := o.resolveRepoForRow(row)
+		repo, issue, ok := o.resolveRepoForRow(row)
 		if !ok {
 			continue
+		}
+		// An issue that is completed or canceled will normally never come
+		// back: watching its PR (and commenting on its thread) is the
+		// duplicate report loop this exists to prevent. EXCEPT for explicit
+		// revivals — /rerun accepts DONE rows (attempt 2+), and the issue's
+		// own state move is config-gated (update_issue_status) and
+		// fire-and-forget, so a rerun of a still-Done issue must keep CI
+		// reporting. Only first attempts get marked.
+		if row.AttemptN <= 1 && linear.IsTerminalStateType(issue.StateType) {
+			o.logger.Info("ci_watch_stop_linear_done",
+				"issue", row.IssueIdentifier, "pr", row.PRURL,
+				"linear_state", issue.StateName, "state_type", issue.StateType)
+			if err := o.db.KVSet(ciWatchStopKey(row.PRURL), "linear_done"); err != nil {
+				o.logger.Warn("ci_watch_stop_marker_failed", "pr", row.PRURL, "err", err)
+			}
+			continue
+		}
+		// The issue is live again after having been terminal — clear the
+		// stale linear_done marker, or the row stays excluded forever even
+		// though a /fix on the same PR would need CI watching back.
+		if v, _ := o.db.KVGet(ciWatchStopKey(row.PRURL)); v == "linear_done" {
+			_ = o.db.KVSet(ciWatchStopKey(row.PRURL), "")
+			o.logger.Info("ci_watch_stop_cleared",
+				"issue", row.IssueIdentifier, "pr", row.PRURL)
+		}
+		// Terminal-PR gate, same semantics as the watcher's per-iteration
+		// check: a merged PR gets its stop marker right here without ever
+		// mounting (this is also what marks non-auto_pick projects whose
+		// DONE_MERGED is never written); a closed PR is reopenable, so it
+		// skips this tick without a marker instead of mounting a watch that
+		// would only log and exit.
+		switch prNumber, err := extractPRNumberFromURL(row.PRURL); {
+		case err != nil:
+			// Unparseable URL: fall through to the mount, which fails the
+			// same way and logs it.
+		default:
+			switch o.ciWatcher.FetchPRState(o.baseCtx(), repo.RepoDir, prNumber, strings.TrimSpace(repo.GhUser)) {
+			case "MERGED":
+				o.logger.Info("ci_watch_stop_pr_merged", "issue", row.IssueIdentifier, "pr", row.PRURL)
+				_ = o.db.KVSet(ciWatchStopKey(row.PRURL), "merged")
+				continue
+			case "CLOSED":
+				o.logger.Info("ci_watch_skip_pr_closed", "issue", row.IssueIdentifier, "pr", row.PRURL)
+				continue
+			}
 		}
 		o.logger.Info("ci_watch_remount",
 			"issue", row.IssueIdentifier, "pr", row.PRURL, "state", row.State)
@@ -848,22 +901,24 @@ func (o *Orchestrator) reconcileCIWatchers() {
 }
 
 // resolveRepoForRow resolves a watchable row's repo through its Linear
-// issue's project. Shared by the CI-watch reconciler and the review
-// compensator. ok=false skips the row (the warning is already logged).
-func (o *Orchestrator) resolveRepoForRow(row store.AdmiralTask) (*store.Repo, bool) {
+// issue's project, returning the issue alongside (callers need its workflow
+// state to detect terminal issues). Shared by the CI-watch reconciler and
+// the review compensator. ok=false skips the row (the warning is already
+// logged).
+func (o *Orchestrator) resolveRepoForRow(row store.AdmiralTask) (*store.Repo, *linear.Issue, bool) {
 	issue, err := o.lc.GetIssue(o.baseCtx(), row.IssueID)
 	if err != nil {
 		o.logger.Warn("watch_reconcile_issue_lookup_failed",
 			"issue", row.IssueIdentifier, "err", err)
-		return nil, false
+		return nil, nil, false
 	}
 	repo, err := o.db.GetRepoByProjectID(issue.ProjectID)
 	if err != nil || repo == nil || !repo.Enabled {
 		o.logger.Warn("watch_reconcile_repo_unresolved",
 			"issue", row.IssueIdentifier, "err", err)
-		return nil, false
+		return nil, nil, false
 	}
-	return repo, true
+	return repo, issue, true
 }
 
 // dispatchFreshAssign claims a fresh admiral_tasks row for the issue,
@@ -979,6 +1034,15 @@ func (o *Orchestrator) dispatchRerun(ev linear.AgentEvent, task *store.AdmiralTa
 		"issue", ev.IssueIdentifier,
 		"new_attempt_n", newAttempt,
 		"prior_pr", task.PRURL)
+
+	// A /rerun is a new attempt on the same issue: a prior CI verdict's
+	// dedup marker for the old PR must not silence the new attempt's
+	// report (report-only deployments especially, where the CI watcher
+	// would dedup-skip a same-head red re-run). The stop marker is kept —
+	// merged stays merged regardless of attempts.
+	if task.PRURL != "" {
+		_ = o.db.KVSet(ciWatchReportKey(task.PRURL), "")
+	}
 
 	// Fold rerun notes into PromptContext so the fresh claude run sees
 	// what the user actually wants this time.

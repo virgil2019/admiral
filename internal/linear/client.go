@@ -234,7 +234,7 @@ const issueQuery = `query Issue($id: String!) {
     description
     url
     priority
-    state { name }
+    state { name type }
     assignee { id }
     team { id }
     project { id }
@@ -259,6 +259,7 @@ func (c *Client) GetIssue(ctx context.Context, id string) (*Issue, error) {
 			Priority    int    `json:"priority"`
 			State       *struct {
 				Name string `json:"name"`
+				Type string `json:"type"`
 			} `json:"state"`
 			Assignee *struct {
 				ID string `json:"id"`
@@ -304,6 +305,7 @@ func (c *Client) GetIssue(ctx context.Context, id string) (*Issue, error) {
 	}
 	if data.Issue.State != nil {
 		out.StateName = data.Issue.State.Name
+		out.StateType = data.Issue.State.Type
 	}
 	if data.Issue.Assignee != nil {
 		out.AssigneeID = data.Issue.Assignee.ID
@@ -508,6 +510,13 @@ const issueBlockersQuery = `query IssueBlockers($id: String!) {
 // display name like "Done"/"Cancelled", which varies per team.
 func blockerResolved(stateType string) bool {
 	return stateType == "completed" || stateType == "canceled"
+}
+
+// IsTerminalStateType reports whether a Linear workflow state type means the
+// issue will never come back: completed or canceled. Used by the CI-watch
+// reconciler to stop watching PRs whose issue is already resolved.
+func IsTerminalStateType(stateType string) bool {
+	return blockerResolved(stateType)
 }
 
 // GetIssueBlockers returns the unresolved issues that block issueID. A blocker
