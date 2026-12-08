@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/georgehuang/admiral/internal/linear"
 	"github.com/georgehuang/admiral/internal/store"
 )
 
@@ -1180,5 +1181,224 @@ func TestFetchCheckRuns_EmptyHeadIsNotFallback(t *testing.T) {
 	}
 	if head != "sha-b" {
 		t.Errorf("head = %q, want sha-b", head)
+	}
+}
+
+// ciWatchStateAwareGh writes a fake gh that answers `pr view --json state`
+// (fetchPRState), `pr view --json headRefOid` (fetchHeadSHA), and
+// `gh pr checks` separately, so tests control PR terminality, head SHA, and
+// verdict independently. state is read from the `state` file next to the
+// script (missing file = "open"); sha likewise from `sha`.
+func ciWatchStateAwareGh(t *testing.T, checksJSON string) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	ghBin := filepath.Join(dir, "fake-gh")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" != \"pr\" ]; then echo fake-token; exit 0; fi\n" +
+		"if [ \"$2\" = \"view\" ]; then\n" +
+		"  if [ \"$5\" = \"state\" ]; then\n" +
+		"    s=$(cat \"$(dirname \"$0\")/state\" 2>/dev/null); [ -n \"$s\" ] || s=open\n" +
+		"    printf '{\"state\":\"%s\"}\\n' \"$s\"; exit 0\n" +
+		"  fi\n" +
+		"  s=$(cat \"$(dirname \"$0\")/sha\" 2>/dev/null); [ -n \"$s\" ] || s=sha-const\n" +
+		"  printf '{\"headRefOid\":\"%s\"}\\n' \"$s\"; exit 0\n" +
+		"fi\n" +
+		"cat <<'JSON'\n" + checksJSON + "\nJSON\n"
+	if err := os.WriteFile(ghBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake gh: %v", err)
+	}
+	return ghBin, dir
+}
+
+func ciWatchWriteFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+}
+
+const ciWatchGreenJSON = `[{"name":"test","status":"completed","conclusion":"success"}]`
+
+// TestCIWatch_StopsOnMergedPR: a merged PR must produce zero comments and a
+// persisted stop marker, so ListWatchableCITasks drops the row and the
+// reconciler never remounts.
+func TestCIWatch_StopsOnMergedPR(t *testing.T) {
+	ghBin, dir := ciWatchStateAwareGh(t, ciWatchGreenJSON)
+	ciWatchWriteFile(t, dir, "state", "MERGED")
+	lc := &mockLinearClient{}
+	db := &mockStore{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w := newCIWatcher(lc, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+
+	w.watch(context.Background(), "https://github.com/acme/repo/pull/7", "", "sess-1", "issue-1", defaultTestGhUser)
+
+	if got := lc.PostCountSnapshot(); got != 0 {
+		t.Errorf("merged PR must post nothing; got %d post(s)", got)
+	}
+	marker, _ := db.KVGet(ciWatchStopKey("https://github.com/acme/repo/pull/7"))
+	if marker != "merged" {
+		t.Errorf("stop marker = %q, want merged", marker)
+	}
+}
+
+// TestCIWatch_StopsOnClosedPR: a closed-unmerged PR is equally terminal.
+func TestCIWatch_StopsOnClosedPR(t *testing.T) {
+	ghBin, dir := ciWatchStateAwareGh(t, ciWatchGreenJSON)
+	ciWatchWriteFile(t, dir, "state", "CLOSED")
+	lc := &mockLinearClient{}
+	db := &mockStore{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w := newCIWatcher(lc, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+
+	w.watch(context.Background(), "https://github.com/acme/repo/pull/7", "", "sess-1", "issue-1", defaultTestGhUser)
+
+	if got := lc.PostCountSnapshot(); got != 0 {
+		t.Errorf("closed PR must post nothing; got %d post(s)", got)
+	}
+	marker, _ := db.KVGet(ciWatchStopKey("https://github.com/acme/repo/pull/7"))
+	if marker != "closed" {
+		t.Errorf("stop marker = %q, want closed", marker)
+	}
+}
+
+// TestCIWatch_GreenDedupSameSHA: repeated watches (the reconciler remounts
+// every interval) observing the same green head post exactly one report.
+func TestCIWatch_GreenDedupSameSHA(t *testing.T) {
+	ghBin, _ := ciWatchStateAwareGh(t, ciWatchGreenJSON)
+	lc := &mockLinearClient{}
+	db := &mockStore{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w := newCIWatcher(lc, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+	prURL := "https://github.com/acme/repo/pull/7"
+
+	w.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+	w.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+	w.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+
+	if got := lc.PostCountSnapshot(); got != 1 {
+		t.Errorf("same green head must post exactly once across remounts; got %d", got)
+	}
+	if strings.Count(lc.GetPostedBody(), "All CI checks passed") != 1 {
+		// PostedBody holds the LAST post; with count==1 this is implied,
+		// but assert the content shape anyway.
+		t.Errorf("posted body should be the green report; got %q", lc.GetPostedBody())
+	}
+}
+
+// TestCIWatch_NewSHAReportsAgain: a new push moves the head and must get a
+// fresh report even after a green report for the previous head.
+func TestCIWatch_NewSHAReportsAgain(t *testing.T) {
+	ghBin, dir := ciWatchStateAwareGh(t, ciWatchGreenJSON)
+	lc := &mockLinearClient{}
+	db := &mockStore{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w := newCIWatcher(lc, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+	prURL := "https://github.com/acme/repo/pull/7"
+
+	w.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+	ciWatchWriteFile(t, dir, "sha", "sha-new-head")
+	w.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+
+	if got := lc.PostCountSnapshot(); got != 2 {
+		t.Errorf("a new head SHA after a green report must post again; got %d post(s)", got)
+	}
+}
+
+// TestCIWatch_DedupMarkerRealStore: the dedup marker lives in sqlite, so a
+// watcher backed by a reopened store (daemon restart) stays silent for the
+// same verdict.
+func TestCIWatch_DedupMarkerRealStore(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "adm.db")
+	prURL := "https://github.com/acme/repo/pull/7"
+	ghBin, _ := ciWatchStateAwareGh(t, ciWatchGreenJSON)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// First process: watch, post, persist markers.
+	s1, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lc1 := &mockLinearClient{}
+	w1 := newCIWatcher(lc1, s1, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+	w1.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+	if got := lc1.PostCountSnapshot(); got != 1 {
+		t.Fatalf("first watch must post once; got %d", got)
+	}
+	_ = s1.Close()
+
+	// Second process: fresh store handle over the same file — the marker
+	// must suppress the repeat report.
+	s2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	lc2 := &mockLinearClient{}
+	w2 := newCIWatcher(lc2, s2, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+	w2.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+	if got := lc2.PostCountSnapshot(); got != 0 {
+		t.Errorf("dedup marker must survive a store reopen; got %d post(s)", got)
+	}
+}
+
+// TestCIWatch_HasIdenticalComment: the belt-and-suspenders guard finds an
+// identical earlier comment on the issue and reports it.
+func TestCIWatch_HasIdenticalComment(t *testing.T) {
+	msg := "✅ All CI checks passed (test). PR is ready for review: https://github.com/acme/repo/pull/7"
+	lc := &mockLinearClient{
+		GetIssueResult: &linear.Issue{
+			ID: "issue-1",
+			Comments: []linear.Comment{
+				{Body: "unrelated", UserName: "george"},
+				{Body: msg, UserName: "Claude Agent"},
+			},
+		},
+	}
+	w := newCIWatcher(lc, &mockStore{}, slog.New(slog.NewTextHandler(io.Discard, nil)), "gh", time.Second, time.Second, 0)
+
+	if !w.hasIdenticalComment(context.Background(), "issue-1", msg) {
+		t.Error("identical comment must be detected")
+	}
+	if w.hasIdenticalComment(context.Background(), "issue-1", msg+" tail") {
+		t.Error("a different comment must not match")
+	}
+}
+
+// TestReconcileCIWatchers_StopsOnLinearDone: a row whose Linear issue is
+// already completed must be skipped AND marked terminal — no watcher mount,
+// no comment, stop marker persisted so it never lands watchable again.
+func TestReconcileCIWatchers_StopsOnLinearDone(t *testing.T) {
+	ghBin, _ := ciWatchStateAwareGh(t, ciWatchGreenJSON)
+	lc := &mockLinearClient{
+		GetIssueResult: &linear.Issue{
+			ID:         "issue-done",
+			Identifier: "DONE-1",
+			ProjectID:  "proj-test",
+			StateName:  "Done",
+			StateType:  "completed",
+		},
+	}
+	db := &mockStore{
+		Repo: &store.Repo{
+			ProjectID: "proj-test", ProjectName: "T", RepoDir: t.TempDir(),
+			BaseBranch: "main", Enabled: true, GhUser: defaultTestGhUser,
+		},
+		WatchableCITasks: []store.AdmiralTask{{
+			IssueID: "issue-done", IssueIdentifier: "DONE-1",
+			State: store.JobStateDone, PRURL: "https://github.com/acme/repo/pull/9",
+		}},
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	o := newTestOrchestrator(t, db, lc, &fakeGhProbe{})
+	o.ciWatcher = newCIWatcher(lc, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+
+	o.reconcileCIWatchers()
+
+	marker, _ := db.KVGet(ciWatchStopKey("https://github.com/acme/repo/pull/9"))
+	if marker != "linear_done" {
+		t.Errorf("stop marker = %q, want linear_done", marker)
+	}
+	if got := lc.PostCountSnapshot(); got != 0 {
+		t.Errorf("reconciler must not post for a done issue; got %d post(s)", got)
 	}
 }

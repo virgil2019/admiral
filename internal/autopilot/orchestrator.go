@@ -66,6 +66,11 @@ type storeInterface interface {
 	HasAnyAutopilotJobForIssue(issueID string) (bool, error)
 
 	GetAdmiralTaskByIssue(issueID string) (*store.AdmiralTask, error)
+	// KVGet / KVSet back the CI-watch stop markers (ci_watch_stop:<pr_url>)
+	// and per-PR report dedup (ci_watch_report:<pr_url>) — sqlite-backed,
+	// so both survive daemon restarts.
+	KVGet(key string) (string, error)
+	KVSet(key, value string) error
 	// Shutdown/reconcile: mark rows interrupted and enumerate in-flight rows
 	// so the reconciler can spot ones no live run owns.
 	MarkInterruptedTasks(reason string) (int, error)
@@ -836,8 +841,22 @@ func (o *Orchestrator) reconcileCIWatchers() {
 		if o.ciWatcher == nil || o.ciWatcher.Watching(row.PRURL) {
 			continue
 		}
-		repo, ok := o.resolveRepoForRow(row)
+		repo, issue, ok := o.resolveRepoForRow(row)
 		if !ok {
+			continue
+		}
+		// An issue that is completed or canceled will never come back:
+		// watching its PR (and commenting on its thread) is the duplicate
+		// report loop this exists to prevent. Mark the row terminal so
+		// ListWatchableCITasks drops it for good — explicitly, not as a
+		// side effect of anything else.
+		if linear.IsTerminalStateType(issue.StateType) {
+			o.logger.Info("ci_watch_stop_linear_done",
+				"issue", row.IssueIdentifier, "pr", row.PRURL,
+				"linear_state", issue.StateName, "state_type", issue.StateType)
+			if err := o.db.KVSet("ci_watch_stop:"+row.PRURL, "linear_done"); err != nil {
+				o.logger.Warn("ci_watch_stop_marker_failed", "pr", row.PRURL, "err", err)
+			}
 			continue
 		}
 		o.logger.Info("ci_watch_remount",
@@ -848,22 +867,24 @@ func (o *Orchestrator) reconcileCIWatchers() {
 }
 
 // resolveRepoForRow resolves a watchable row's repo through its Linear
-// issue's project. Shared by the CI-watch reconciler and the review
-// compensator. ok=false skips the row (the warning is already logged).
-func (o *Orchestrator) resolveRepoForRow(row store.AdmiralTask) (*store.Repo, bool) {
+// issue's project, returning the issue alongside (callers need its workflow
+// state to detect terminal issues). Shared by the CI-watch reconciler and
+// the review compensator. ok=false skips the row (the warning is already
+// logged).
+func (o *Orchestrator) resolveRepoForRow(row store.AdmiralTask) (*store.Repo, *linear.Issue, bool) {
 	issue, err := o.lc.GetIssue(o.baseCtx(), row.IssueID)
 	if err != nil {
 		o.logger.Warn("watch_reconcile_issue_lookup_failed",
 			"issue", row.IssueIdentifier, "err", err)
-		return nil, false
+		return nil, nil, false
 	}
 	repo, err := o.db.GetRepoByProjectID(issue.ProjectID)
 	if err != nil || repo == nil || !repo.Enabled {
 		o.logger.Warn("watch_reconcile_repo_unresolved",
 			"issue", row.IssueIdentifier, "err", err)
-		return nil, false
+		return nil, nil, false
 	}
-	return repo, true
+	return repo, issue, true
 }
 
 // dispatchFreshAssign claims a fresh admiral_tasks row for the issue,

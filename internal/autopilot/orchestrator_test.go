@@ -391,6 +391,7 @@ type mockLinearClient struct {
 	PostErr        error
 	PostedBodyMu   sync.Mutex
 	PostedActivity linear.AgentActivity
+	PostCount      int
 
 	// GetIssue override
 	GetIssueResult *linear.Issue
@@ -459,8 +460,17 @@ func (m *mockLinearClient) PostAgentActivity(ctx context.Context, sessionID stri
 	m.PostedBodyMu.Lock()
 	m.PostedBody = a.Body
 	m.PostedActivity = a
+	m.PostCount++
 	m.PostedBodyMu.Unlock()
 	return m.PostErr
+}
+
+// PostCount returns how many agent activities were posted (CI-watch dedup
+// tests count posts rather than inspect the single PostedBody).
+func (m *mockLinearClient) PostCountSnapshot() int {
+	m.PostedBodyMu.Lock()
+	defer m.PostedBodyMu.Unlock()
+	return m.PostCount
 }
 
 func (m *mockLinearClient) GetPostedBody() string {
@@ -561,6 +571,10 @@ func (m *mockLinearClient) GetProjectTeamID(_ context.Context, _ string) (string
 
 // mockStore implements storeInterface for testing.
 type mockStore struct {
+	// kv backs KVGet/KVSet (CI-watch stop markers and report dedup).
+	kvMu sync.Mutex
+	kv   map[string]string
+
 	// PendingQuestionLookups counts GetPendingQuestionByID calls (the first
 	// step of dispatchAwaitingReply).
 	PendingQuestionLookups int
@@ -858,6 +872,22 @@ func (m *mockStore) ListWatchableCITasks() ([]store.AdmiralTask, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.WatchableCITasks, m.WatchableCITasksErr
+}
+
+func (m *mockStore) KVGet(key string) (string, error) {
+	m.kvMu.Lock()
+	defer m.kvMu.Unlock()
+	return m.kv[key], nil
+}
+
+func (m *mockStore) KVSet(key, value string) error {
+	m.kvMu.Lock()
+	defer m.kvMu.Unlock()
+	if m.kv == nil {
+		m.kv = make(map[string]string)
+	}
+	m.kv[key] = value
+	return nil
 }
 
 func (m *mockStore) ListRecoverableTasks() ([]store.AdmiralTask, error) {

@@ -219,6 +219,23 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 	staleObservations := 0
 	// round counts FIX ROUNDS spent, not loop iterations.
 	for round := 0; ; {
+		// Terminal PR check on every iteration: the reconciler remounts this
+		// watch every ciWatchReconcileInterval, and a PR merged or closed in
+		// between must go silent — one log line, a persisted stop marker,
+		// and no comment (the repeated "All CI checks passed" after merge is
+		// the exact bug this stops). Fail-open on the state fetch: an
+		// unreadable state is not evidence of terminality.
+		switch prState := w.fetchPRState(ctx, repoDir, prNumber, ghUser); prState {
+		case "MERGED":
+			w.logger.Info("ci_watch_stop_pr_merged", "pr_url", prURL)
+			w.markCIWatchStop(prURL, "merged")
+			return
+		case "CLOSED":
+			w.logger.Info("ci_watch_stop_pr_closed", "pr_url", prURL)
+			w.markCIWatchStop(prURL, "closed")
+			return
+		}
+
 		runs, sha, ok := w.pollUntilFinal(ctx, repoDir, prNumber, ghUser, prURL)
 		if !ok {
 			// After announcing fix rounds, silence would leave the thread
@@ -240,6 +257,26 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 			if round > 0 {
 				msg += fmt.Sprintf("\n\n_(admiral: green after %d automatic fix round(s))_", round)
 			}
+			// Dedup, keyed on (PR, head SHA, verdict): the reconciler
+			// remounts this watch every interval, and each remount observes
+			// the same green head — without this, the same verdict posts
+			// forever until the issue goes Done. A new push moves the head
+			// and reports again. The marker is sqlite-backed, so it holds
+			// across daemon restarts.
+			if w.alreadyReported(prURL, sha, "green") {
+				w.logger.Info("ci_watch_dedup_skip",
+					"pr_url", prURL, "head", shortSHA(sha), "verdict", "green")
+				return
+			}
+			// Belt and suspenders: an identical comment already on the
+			// issue thread means the report went out earlier (e.g. the
+			// dedup marker was lost) — never say it twice.
+			if w.hasIdenticalComment(ctx, issueID, msg) {
+				w.logger.Info("ci_watch_identical_comment_skip", "pr_url", prURL, "issue", issueID)
+				w.markReported(prURL, sha, "green")
+				return
+			}
+			w.markReported(prURL, sha, "green")
 			w.postResult(ctx, sessionID, linear.Response(msg))
 			return
 		}
@@ -264,6 +301,17 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 		staleObservations = 0
 
 		failure := describeFailedChecks(failed)
+
+		// Failure-verdict dedup, same keying as the green path: a remount
+		// observing the same red head must not re-report it. In-process fix
+		// rounds move to a new SHA (or hit the stale-head branch above), so
+		// marking here never suppresses the loop's own later verdicts.
+		if w.alreadyReported(prURL, sha, "fail") {
+			w.logger.Info("ci_watch_dedup_skip",
+				"pr_url", prURL, "head", shortSHA(sha), "verdict", "fail")
+			return
+		}
+		w.markReported(prURL, sha, "fail")
 
 		// The row may have been superseded since the watch started (a
 		// /rerun on the issue reuses it for a new attempt, possibly on a
@@ -518,6 +566,99 @@ func (w *CIWatcher) fetchHeadSHAEnv(ctx context.Context, dir string, prNumber in
 		return "", fmt.Errorf("parse gh pr view output: %w", err)
 	}
 	return v.HeadRefOid, nil
+}
+
+// fetchPRState returns the PR's GitHub state ("open" / "merged" / "closed"),
+// or "" when it cannot be determined — callers fail open on empty, since an
+// unreadable state is not evidence of terminality.
+func (w *CIWatcher) fetchPRState(ctx context.Context, repoDir string, prNumber int, ghUser string) string {
+	ctx, cancel := context.WithTimeout(ctx, w.fetchTimeout)
+	defer cancel()
+
+	dir := repoDir
+	if dir == "" {
+		dir = "."
+	}
+	env, err := w.accounts.EnvFor(ctx, ghUser)
+	if err != nil {
+		w.logger.Warn("ci_watch_pr_state_env_failed", "pr_number", prNumber, "err", err)
+		return ""
+	}
+	out, err := captureCmdEnv(ctx, dir, env, w.ghBin,
+		"pr", "view", fmt.Sprintf("%d", prNumber), "--json", "state")
+	if err != nil {
+		w.logger.Warn("ci_watch_pr_state_fetch_failed", "pr_number", prNumber, "err", err)
+		return ""
+	}
+	var v struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal([]byte(out), &v); err != nil {
+		w.logger.Warn("ci_watch_pr_state_parse_failed", "pr_number", prNumber, "err", err)
+		return ""
+	}
+	return v.State
+}
+
+// ciWatchStopKey / ciWatchReportKey are the kv keys backing CI-watch
+// terminal markers and per-verdict report dedup. Keyed by pr_url; both
+// live in sqlite, so they survive daemon restarts.
+func ciWatchStopKey(prURL string) string   { return "ci_watch_stop:" + prURL }
+func ciWatchReportKey(prURL string) string { return "ci_watch_report:" + prURL }
+
+// markCIWatchStop persists that a PR reached a terminal state (merged /
+// closed) or its Linear issue resolved (linear_done). ListWatchableCITasks
+// excludes marked PRs, so the reconciler never remounts them — regardless
+// of auto_pick_enabled, where DONE_MERGED is never written.
+func (w *CIWatcher) markCIWatchStop(prURL, reason string) {
+	if err := w.db.KVSet(ciWatchStopKey(prURL), reason); err != nil {
+		w.logger.Warn("ci_watch_stop_marker_failed", "pr_url", prURL, "err", err)
+	}
+}
+
+// markReported records that verdict (green|fail) was reported for the PR's
+// current head SHA, so a remount observing the identical verdict stays
+// silent. Empty SHAs are never recorded — an unreadable head cannot be
+// deduped against.
+func (w *CIWatcher) markReported(prURL, sha, verdict string) {
+	if sha == "" {
+		return
+	}
+	if err := w.db.KVSet(ciWatchReportKey(prURL), sha+"|"+verdict); err != nil {
+		w.logger.Warn("ci_watch_report_marker_failed", "pr_url", prURL, "err", err)
+	}
+}
+
+// alreadyReported reports whether this exact (PR, head SHA, verdict) was
+// already posted.
+func (w *CIWatcher) alreadyReported(prURL, sha, verdict string) bool {
+	if sha == "" {
+		return false
+	}
+	last, err := w.db.KVGet(ciWatchReportKey(prURL))
+	if err != nil || last == "" {
+		return false
+	}
+	return last == sha+"|"+verdict
+}
+
+// hasIdenticalComment checks the issue's recent comments for an exact
+// duplicate of msg — the last-resort guard against saying the same thing
+// twice (e.g. after a lost dedup marker). Best-effort: a lookup failure
+// never suppresses the report.
+func (w *CIWatcher) hasIdenticalComment(ctx context.Context, issueID, msg string) bool {
+	ictx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	issue, err := w.lc.GetIssue(ictx, issueID)
+	if err != nil || issue == nil {
+		return false
+	}
+	for _, c := range issue.Comments {
+		if strings.TrimSpace(c.Body) == strings.TrimSpace(msg) {
+			return true
+		}
+	}
+	return false
 }
 
 // shortSHA abbreviates a commit SHA for human-facing text.
