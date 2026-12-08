@@ -1423,7 +1423,7 @@ func (s *Store) IncrementAutoResumeCount(issueID string, attemptN int) (int, err
 // only merged PRs' rows.
 func (s *Store) ListWatchableCITasks() ([]AdmiralTask, error) {
 	rows, err := s.DB.Query(`
-		SELECT issue_id, COALESCE(issue_identifier,''), state,
+		SELECT issue_id, COALESCE(issue_identifier,''), state, attempt_n,
 		       COALESCE(pr_url,''), COALESCE(last_event_session_id,'')
 		  FROM admiral_tasks
 		 WHERE COALESCE(pr_url,'') != ''
@@ -1441,7 +1441,7 @@ func (s *Store) ListWatchableCITasks() ([]AdmiralTask, error) {
 	var out []AdmiralTask
 	for rows.Next() {
 		var t AdmiralTask
-		if err := rows.Scan(&t.IssueID, &t.IssueIdentifier, &t.State,
+		if err := rows.Scan(&t.IssueID, &t.IssueIdentifier, &t.State, &t.AttemptN,
 			&t.PRURL, &t.LastEventSessionID); err != nil {
 			return nil, err
 		}

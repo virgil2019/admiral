@@ -284,26 +284,31 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 				return
 			}
 			// Identical-comment guard ONLY when no marker exists at all
-			// (lost KV, fresh DB): with a present marker the dedup above is
-			// authoritative. The head identity in the message keeps the
-			// prefix comparison head-aware — an older verdict's comment
-			// cannot match a new head's report. Agent activities surface as
-			// issue comments (verified live), the 20 fetched are the most
-			// recent (Linear returns them newest-first, verified live), and
-			// the prefix comparison absorbs the fix-round note difference.
-			if last, _ := w.db.KVGet(ciWatchReportKey(prURL)); last == "" {
-				if w.hasIdenticalCommentPrefix(ctx, issueID, base) {
-					w.logger.Info("ci_watch_identical_comment_skip", "pr_url", prURL, "issue", issueID)
-					w.markReported(prURL, sha, checksID, "green")
-					return
-				}
+			// (lost KV, fresh DB), and only when the head SHA was readable:
+			// the message's head identity is what makes the comparison
+			// head-aware — head-less, an older verdict's comment can text-
+			// match and conservatively suppressing is worse than one
+			// duplicate. With a present marker the dedup above is
+			// authoritative. Agent activities surface as issue comments
+			// (verified live), the 20 fetched are the most recent (Linear
+			// returns them newest-first, verified live), and the prefix
+			// comparison absorbs the fix-round note difference.
+			if last, _ := w.db.KVGet(ciWatchReportKey(prURL)); sha != "" && last == "" &&
+				w.hasIdenticalCommentPrefix(ctx, issueID, base) {
+				w.logger.Info("ci_watch_identical_comment_skip", "pr_url", prURL, "issue", issueID)
+				w.markReported(prURL, sha, checksID, "green")
+				return
 			}
 			// Post FIRST, mark after: postResult swallows final failure,
 			// and a marker written before a failed post would silence the
 			// report forever — the remount would dedup-skip a verdict that
 			// never reached the thread. A crash in the tiny post→mark
 			// window risks one duplicate, caught by the identical-comment
-			// guard above.
+			// guard above. And the merge could have landed while checks
+			// were polling — never tell a merged PR it is ready for review.
+			if w.stopIfMerged(ctx, repoDir, prNumber, ghUser, prURL) {
+				return
+			}
 			if err := w.postResult(ctx, sessionID, linear.Response(msg)); err != nil {
 				return
 			}
@@ -426,6 +431,9 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 		// is NOT retried by the reconciler (pre-existing behavior) — the
 		// marker merely stays consistent with what was posted.
 		if w.fixRound == nil || w.maxFixRounds <= 0 {
+			if w.stopIfMerged(ctx, repoDir, prNumber, ghUser, prURL) {
+				return
+			}
 			if err := w.escalateCI(ctx, fmt.Sprintf(
 				"❌ CI failed on PR %s:\n%s\n\nAutomatic CI fixing is disabled (ci_fix_max_rounds is 0). Manual intervention needed — use `/rerun` on the issue.",
 				prURL, failure), sessionID, issueID, prURL); err == nil {
@@ -434,6 +442,9 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 			return
 		}
 		if round >= w.maxFixRounds {
+			if w.stopIfMerged(ctx, repoDir, prNumber, ghUser, prURL) {
+				return
+			}
 			if err := w.escalateCI(ctx, fmt.Sprintf(
 				"❌ CI failed on PR %s:\n%s\n\nadmiral attempted %d automatic fix round(s) without success. Manual intervention needed — use `/rerun` on the issue.",
 				prURL, failure, round), sessionID, issueID, prURL); err == nil {
@@ -442,6 +453,9 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 			return
 		}
 
+		if w.stopIfMerged(ctx, repoDir, prNumber, ghUser, prURL) {
+			return
+		}
 		if err := w.postResult(ctx, sessionID, linear.Response(fmt.Sprintf(
 			"❌ CI failed:\n%s\n\nadmiral is attempting an automatic fix (round %d/%d).",
 			failure, round+1, w.maxFixRounds))); err == nil {
@@ -454,11 +468,12 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 				// say so. Stamping FAILED here would strand a healthy task
 				// (FAILED is terminal for /resume and the reconciler).
 				w.logger.Info("ci_fix_round_interrupted", "pr_url", prURL, "round", round+1)
-				// Do NOT promise continuation: CI watches are in-process
-				// only, so nothing re-attaches after a restart (persisting
-				// them is the follow-up). Say what actually happened.
+				// CI watches are in-process, but the reconciler remounts
+				// DONE rows every interval and its dedup-resume path
+				// re-attempts the fix — say what actually happens instead
+				// of telling the user to act manually.
 				w.postResult(ctx, sessionID, linear.Response(fmt.Sprintf(
-					"⏸ admiral is restarting — the automatic CI fix round was stopped and was NOT resumed. The task stays DONE; check the PR's CI and comment `/fix` if it still fails. PR: %s",
+					"⏸ admiral is restarting — the automatic CI fix round was interrupted. admiral will re-check CI and re-attempt the fix after restart; if it is still failing afterwards, comment `/fix`. PR: %s",
 					prURL)))
 				return
 			}
@@ -628,6 +643,21 @@ func (w *CIWatcher) FetchPRState(ctx context.Context, repoDir string, prNumber i
 	return w.fetchPRState(ctx, repoDir, prNumber, ghUser)
 }
 
+// stopIfMerged re-checks the PR state right before a verdict post. The
+// terminal check runs at iteration start, but checks conclude DURING
+// pollUntilFinal — a merge landing in that window (admin merge bypassing
+// required checks) must not get the "PR is ready for review" comment; one
+// stray post-merge comment was exactly the loop this change removes.
+// Returns true when the watch should stop.
+func (w *CIWatcher) stopIfMerged(ctx context.Context, repoDir string, prNumber int, ghUser, prURL string) bool {
+	if w.fetchPRState(ctx, repoDir, prNumber, ghUser) == "MERGED" {
+		w.logger.Info("ci_watch_stop_pr_merged", "pr_url", prURL, "when", "pre_post")
+		w.markCIWatchStop(prURL, "merged")
+		return true
+	}
+	return false
+}
+
 // fetchPRState returns the PR's GitHub state ("open" / "merged" / "closed"),
 // or "" when it cannot be determined — callers fail open on empty, since an
 // unreadable state is not evidence of terminality.
@@ -666,10 +696,12 @@ func (w *CIWatcher) fetchPRState(ctx context.Context, repoDir string, prNumber i
 func ciWatchStopKey(prURL string) string   { return "ci_watch_stop:" + prURL }
 func ciWatchReportKey(prURL string) string { return "ci_watch_report:" + prURL }
 
-// markCIWatchStop persists that a PR reached a terminal state (merged /
-// closed) or its Linear issue resolved (linear_done). ListWatchableCITasks
-// excludes marked PRs, so the reconciler never remounts them — regardless
-// of auto_pick_enabled, where DONE_MERGED is never written.
+// markCIWatchStop persists that a PR reached a terminal state — merged (by
+// the watcher or the reconciler) — or that its Linear issue resolved
+// (linear_done, written by the reconciler for first attempts). CLOSED is
+// deliberately never persisted: GitHub PRs can be reopened. Merged markers
+// exclude the PR from ListWatchableCITasks regardless of auto_pick_enabled,
+// where DONE_MERGED is never written.
 func (w *CIWatcher) markCIWatchStop(prURL, reason string) {
 	if err := w.db.KVSet(ciWatchStopKey(prURL), reason); err != nil {
 		w.logger.Warn("ci_watch_stop_marker_failed", "pr_url", prURL, "err", err)
@@ -677,11 +709,13 @@ func (w *CIWatcher) markCIWatchStop(prURL, reason string) {
 }
 
 // markReported records that verdict was reported for the PR head, keyed on
-// BOTH identities when known: the head SHA and the check-results identity.
+// both identities when known: the head SHA and the check-results identity.
 // Identities flap under partial gh failures (one remount cannot read the
-// head SHA but fetches checks, the next can), so matching either component
-// is what keeps a single verdict deduped across remounts. A marker with
-// both parts empty is never written.
+// head SHA but fetches checks, the next can). The head SHA component
+// matches across remounts; the checks component matches only between two
+// head-less remounts — checks identity is head-agnostic, so a mixed pair
+// conservatively re-posts rather than risk silencing a new head's verdict.
+// A marker with both parts empty is never written.
 func (w *CIWatcher) markReported(prURL, sha, checksID, verdict string) {
 	if sha == "" && checksID == "" {
 		return

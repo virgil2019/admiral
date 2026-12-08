@@ -5361,9 +5361,6 @@ type mockCIWatcher struct {
 	mu       sync.Mutex
 	watching map[string]bool
 	mounted  []string
-	// StateByPR, when set, answers FetchPRState per PR URL (reconciler
-	// terminal-PR gate tests); missing keys and unset map = "open".
-	StateByPR map[string]string
 }
 
 func (m *mockCIWatcher) WatchPR(_ context.Context, prURL, _, _, _, _ string) {
@@ -5382,22 +5379,7 @@ func (m *mockCIWatcher) Watching(prURL string) bool {
 func (m *mockCIWatcher) SetFixRound(fn func(context.Context, *store.AdmiralTask, string) error) {}
 
 func (m *mockCIWatcher) FetchPRState(_ context.Context, _ string, _ int, _ string) string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if s, ok := m.StateByPR[""]; ok {
-		return s
-	}
 	return "open"
-}
-
-// StateFor returns the state the mock answers for prURL.
-func (m *mockCIWatcher) SetState(state string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.StateByPR == nil {
-		m.StateByPR = make(map[string]string)
-	}
-	m.StateByPR[""] = state
 }
 
 // The reconciler mounts watchers for watchable rows that have none, resolves

@@ -848,12 +848,14 @@ func (o *Orchestrator) reconcileCIWatchers() {
 		if !ok {
 			continue
 		}
-		// An issue that is completed or canceled will never come back:
-		// watching its PR (and commenting on its thread) is the duplicate
-		// report loop this exists to prevent. Mark the row terminal so
-		// ListWatchableCITasks drops it for good — explicitly, not as a
-		// side effect of anything else.
-		if linear.IsTerminalStateType(issue.StateType) {
+		// An issue that is completed or canceled will normally never come
+		// back: watching its PR (and commenting on its thread) is the
+		// duplicate report loop this exists to prevent. EXCEPT for explicit
+		// revivals — /rerun accepts DONE rows (attempt 2+), and the issue's
+		// own state move is config-gated (update_issue_status) and
+		// fire-and-forget, so a rerun of a still-Done issue must keep CI
+		// reporting. Only first attempts get marked.
+		if row.AttemptN <= 1 && linear.IsTerminalStateType(issue.StateType) {
 			o.logger.Info("ci_watch_stop_linear_done",
 				"issue", row.IssueIdentifier, "pr", row.PRURL,
 				"linear_state", issue.StateName, "state_type", issue.StateType)

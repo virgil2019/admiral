@@ -1149,7 +1149,7 @@ func TestWatchPR_InterruptedFixRoundDoesNotFailTask(t *testing.T) {
 	defer cancel()
 	w.WatchPR(ctx, db.AdmiralTask.PRURL, t.TempDir(), "sess-1", db.AdmiralTask.IssueID, defaultTestGhUser)
 
-	ciWatchTaskFailure(t, lc, "was NOT resumed")
+	ciWatchTaskFailure(t, lc, "the automatic CI fix round was interrupted")
 	if state, errMsg := taskStateSnapshot(db); state != store.JobStateDone || errMsg != "" {
 		t.Errorf("task = %q/%q, want it left DONE for the next boot", state, errMsg)
 	}
@@ -1648,7 +1648,17 @@ func TestCIWatch_GreenGuardSuppressesSameHeadOnly(t *testing.T) {
 // must NOT dedup against a head-ful marker: checks identity is
 // head-agnostic, so a mixed pair conservatively re-posts).
 func TestCIWatch_DedupMatchesHeadlessRemounts(t *testing.T) {
-	ghBin, _ := ciWatchFakeGh(t, 0) // pr view unparseable → head-less; checks all green
+	dir := t.TempDir()
+	// pr view (any args) → garbage output so fetchHeadSHA fails and the
+	// remount runs head-less; pr checks → green JSON.
+	ghBin := filepath.Join(dir, "fake-gh")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" != \"pr\" ]; then echo fake-token; exit 0; fi\n" +
+		"if [ \"$2\" = \"view\" ]; then echo 'gh: view unavailable'; exit 1; fi\n" +
+		`echo '[{"name":"test","status":"completed","conclusion":"success"}]'` + "\n"
+	if err := os.WriteFile(ghBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake gh: %v", err)
+	}
 	prURL := "https://github.com/acme/repo/pull/7"
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -1664,10 +1674,91 @@ func TestCIWatch_DedupMatchesHeadlessRemounts(t *testing.T) {
 	if got := lc.PostCountSnapshot(); got != 1 {
 		t.Fatalf("first head-less remount must post once; got %d", got)
 	}
+	// The marker must be head-less (empty sha component, checks filled).
+	marker, _ := db.KVGet(ciWatchReportKey(prURL))
+	if !strings.HasPrefix(marker, "|checks:") {
+		t.Errorf("marker = %q, want a head-less checks-identity marker", marker)
+	}
 
+	// Second head-less remount dedups via the checks identity.
 	w2 := newCIWatcher(lc, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
 	w2.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
 	if got := lc.PostCountSnapshot(); got != 1 {
 		t.Errorf("second head-less remount must stay deduped; got %d total post(s)", got)
+	}
+}
+
+// TestReconcileCIWatchers_RerunExemptFromLinearDoneGate: a /rerun (attempt
+// 2+) of an issue still in a terminal Linear state is an explicit revival —
+// the reconciler must NOT mark it linear_done and must mount the watcher.
+func TestReconcileCIWatchers_RerunExemptFromLinearDoneGate(t *testing.T) {
+	prURL := "https://github.com/acme/repo/pull/13"
+	lc := &mockLinearClient{
+		GetIssueResult: &linear.Issue{
+			ID: "issue-rerun", Identifier: "RERUN-1", ProjectID: "proj-test",
+			StateName: "Done", StateType: "completed",
+		},
+	}
+	db := &mockStore{
+		Repo: &store.Repo{
+			ProjectID: "proj-test", ProjectName: "T", RepoDir: t.TempDir(),
+			BaseBranch: "main", Enabled: true, GhUser: defaultTestGhUser,
+		},
+		WatchableCITasks: []store.AdmiralTask{{
+			IssueID: "issue-rerun", IssueIdentifier: "RERUN-1", AttemptN: 2,
+			State: store.JobStateDone, PRURL: prURL,
+		}},
+	}
+	o := newTestOrchestrator(t, db, lc, &fakeGhProbe{})
+	mcw := &mockCIWatcher{watching: make(map[string]bool)}
+	o.ciWatcher = mcw
+
+	o.reconcileCIWatchers()
+
+	if marker, _ := db.KVGet(ciWatchStopKey(prURL)); marker != "" {
+		t.Errorf("rerun attempt must not be marked linear_done; got %q", marker)
+	}
+	mcw.mu.Lock()
+	mounted := len(mcw.mounted)
+	mcw.mu.Unlock()
+	if mounted != 1 {
+		t.Errorf("rerun attempt's PR must mount; mounts = %d", mounted)
+	}
+}
+
+// TestCIWatch_StopIfMergedBeforePost: a merge landing while checks were
+// polling must not get the green report — the pre-post state re-check
+// stops the watch and persists the marker instead.
+func TestCIWatch_StopIfMergedBeforePost(t *testing.T) {
+	dir := t.TempDir()
+	ghBin := filepath.Join(dir, "fake-gh")
+	// State reads: 1st (iteration top) → open; 2nd (pre-post) → MERGED.
+	// pr view headRefOid → fixed sha; pr checks → green.
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" != \"pr\" ]; then echo fake-token; exit 0; fi\n" +
+		"if [ \"$2\" = \"view\" ]; then\n" +
+		"  if [ \"$5\" = \"state\" ]; then\n" +
+		"    d=$(dirname \"$0\"); n=$(cat \"$d/sn\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"$d/sn\"\n" +
+		"    if [ $n -ge 2 ]; then echo '{\"state\":\"MERGED\"}'; else echo '{\"state\":\"open\"}'; fi\n" +
+		"    exit 0\n" +
+		"  fi\n" +
+		"  echo '{\"headRefOid\":\"sha-mid\"}'; exit 0\n" +
+		"fi\n" +
+		`echo '[{"name":"test","status":"completed","conclusion":"success"}]'` + "\n"
+	if err := os.WriteFile(ghBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lc := &mockLinearClient{}
+	db := &mockStore{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w := newCIWatcher(lc, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+
+	w.watch(context.Background(), "https://github.com/acme/repo/pull/7", "", "sess-1", "issue-1", defaultTestGhUser)
+
+	if got := lc.PostCountSnapshot(); got != 0 {
+		t.Errorf("green report must not post after a mid-poll merge; got %d post(s)", got)
+	}
+	if marker, _ := db.KVGet(ciWatchStopKey("https://github.com/acme/repo/pull/7")); marker != "merged" {
+		t.Errorf("stop marker = %q, want merged", marker)
 	}
 }
