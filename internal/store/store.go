@@ -1411,14 +1411,22 @@ func (s *Store) IncrementAutoResumeCount(issueID string, attemptN int) (int, err
 // reconciler mounts watchers for these on boot and on a ticker — daemon
 // restarts and crash windows otherwise leave the PR unwatched, and CI
 // failures during those gaps were silently lost. DONE_MERGED is excluded:
-// a merged PR has no CI to watch.
+// a merged PR has no CI to watch. Rows whose PR was observed merged/closed
+// (by the watcher itself) or whose Linear issue is completed/canceled (by
+// the reconciler) are excluded too, via the kv ci_watch_stop marker — this
+// holds regardless of auto_pick_enabled, where DONE_MERGED is never written.
 func (s *Store) ListWatchableCITasks() ([]AdmiralTask, error) {
 	rows, err := s.DB.Query(`
 		SELECT issue_id, COALESCE(issue_identifier,''), state,
 		       COALESCE(pr_url,''), COALESCE(last_event_session_id,'')
 		  FROM admiral_tasks
 		 WHERE COALESCE(pr_url,'') != ''
-		   AND state IN (?, ?)`,
+		   AND state IN (?, ?)
+		   AND NOT EXISTS (
+		       SELECT 1 FROM kv
+		        WHERE key = 'ci_watch_stop:' || pr_url
+		          AND COALESCE(value, '') != ''
+		   )`,
 		JobStateDone, JobStateDoneThreadInconsistent)
 	if err != nil {
 		return nil, err
