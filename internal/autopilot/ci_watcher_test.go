@@ -1241,7 +1241,9 @@ func TestCIWatch_StopsOnMergedPR(t *testing.T) {
 	}
 }
 
-// TestCIWatch_StopsOnClosedPR: a closed-unmerged PR is equally terminal.
+// TestCIWatch_StopsOnClosedPR: a closed PR stops this watch with zero
+// comments — but deliberately without a permanent marker, since GitHub PRs
+// can be reopened; the reconciler re-checks state on its next tick.
 func TestCIWatch_StopsOnClosedPR(t *testing.T) {
 	ghBin, dir := ciWatchStateAwareGh(t, ciWatchGreenJSON)
 	ciWatchWriteFile(t, dir, "state", "CLOSED")
@@ -1256,8 +1258,57 @@ func TestCIWatch_StopsOnClosedPR(t *testing.T) {
 		t.Errorf("closed PR must post nothing; got %d post(s)", got)
 	}
 	marker, _ := db.KVGet(ciWatchStopKey("https://github.com/acme/repo/pull/7"))
-	if marker != "closed" {
-		t.Errorf("stop marker = %q, want closed", marker)
+	if marker != "" {
+		t.Errorf("closed PR must not persist a permanent stop marker (reopenable); got %q", marker)
+	}
+}
+
+// TestCIWatch_FailDedupResumesFixAfterRestart: a daemon restart mid-fix
+// must not leave the thread hanging on the "attempting an automatic fix"
+// promise. The remount dedup-hits the same red head, but with fix machinery
+// available it resumes a fix round instead of returning silently.
+func TestCIWatch_FailDedupResumesFixAfterRestart(t *testing.T) {
+	ghBin, _ := ciWatchFakeGh(t, 999) // effectively always red, same head SHA
+	prURL := "https://github.com/acme/repo/pull/7"
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Process 1: failure reported, fix round promised, then the daemon dies
+	// mid-round (errFixRoundInterrupted). The row stays DONE, the fail
+	// verdict is marked.
+	db := &mockStore{
+		AdmiralTask: &store.AdmiralTask{
+			IssueID: "issue-1", IssueIdentifier: "TEST-1", State: store.JobStateDone,
+			Branch: "linear/TEST-1", PRURL: prURL, WorktreePath: "/tmp/wt",
+		},
+	}
+	db.LiveAdmiralTask = db.AdmiralTask
+	lc1 := &mockLinearClient{}
+	w1 := newCIWatcher(lc1, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 2)
+	fixCalls := 0
+	w1.fixRound = func(_ context.Context, _ *store.AdmiralTask, _ string) error {
+		fixCalls++
+		return errFixRoundInterrupted
+	}
+	w1.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+	if fixCalls != 1 {
+		t.Fatalf("process 1 must spend exactly one fix round; got %d", fixCalls)
+	}
+
+	// Process 2 (post-restart remount): same red head, dedup marker present.
+	// With a working fixRound it must resume instead of staying silent.
+	lc2 := &mockLinearClient{}
+	w2 := newCIWatcher(lc2, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 2)
+	w2.fixRound = func(_ context.Context, _ *store.AdmiralTask, _ string) error {
+		fixCalls++
+		return nil
+	}
+	w2.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+
+	if fixCalls != 2 {
+		t.Errorf("remount must resume the fix (round spent); fixCalls = %d", fixCalls)
+	}
+	if got := lc2.PostCountSnapshot(); got == 0 {
+		t.Error("remount must post something (fix resumed or escalation), never go silent")
 	}
 }
 

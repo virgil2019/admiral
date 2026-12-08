@@ -220,11 +220,13 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 	// round counts FIX ROUNDS spent, not loop iterations.
 	for round := 0; ; {
 		// Terminal PR check on every iteration: the reconciler remounts this
-		// watch every ciWatchReconcileInterval, and a PR merged or closed in
-		// between must go silent — one log line, a persisted stop marker,
-		// and no comment (the repeated "All CI checks passed" after merge is
-		// the exact bug this stops). Fail-open on the state fetch: an
-		// unreadable state is not evidence of terminality.
+		// watch every ciWatchReconcileInterval, and a PR merged in between
+		// must go silent — one log line, a persisted stop marker, and no
+		// comment (the repeated "All CI checks passed" after merge is the
+		// exact bug this stops). Fail-open on the state fetch: an unreadable
+		// state is not evidence of terminality. CLOSED is deliberately NOT
+		// marked: GitHub PRs can be reopened, so a closed PR only stops this
+		// watch — the reconciler re-checks state on its next tick.
 		switch prState := w.fetchPRState(ctx, repoDir, prNumber, ghUser); prState {
 		case "MERGED":
 			w.logger.Info("ci_watch_stop_pr_merged", "pr_url", prURL)
@@ -232,7 +234,6 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 			return
 		case "CLOSED":
 			w.logger.Info("ci_watch_stop_pr_closed", "pr_url", prURL)
-			w.markCIWatchStop(prURL, "closed")
 			return
 		}
 
@@ -251,6 +252,14 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 		}
 
 		failed := failedChecks(runs)
+		// Dedup identity: the head SHA when readable, else a stable identity
+		// derived from the check results themselves — an empty SHA must not
+		// bypass dedup entirely (gh pr view can fail while gh pr checks
+		// succeeds).
+		verdictID := sha
+		if verdictID == "" {
+			verdictID = checksIdentity(runs)
+		}
 		if len(failed) == 0 {
 			checkNames := checkNamesList(runs)
 			msg := fmt.Sprintf("✅ All CI checks passed (%s). PR is ready for review: %s", checkNames, prURL)
@@ -263,21 +272,29 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 			// forever until the issue goes Done. A new push moves the head
 			// and reports again. The marker is sqlite-backed, so it holds
 			// across daemon restarts.
-			if w.alreadyReported(prURL, sha, "green") {
+			if w.alreadyReported(prURL, verdictID, "green") {
 				w.logger.Info("ci_watch_dedup_skip",
 					"pr_url", prURL, "head", shortSHA(sha), "verdict", "green")
 				return
 			}
 			// Belt and suspenders: an identical comment already on the
 			// issue thread means the report went out earlier (e.g. the
-			// dedup marker was lost) — never say it twice.
+			// dedup marker was lost) — never say it twice. Agent activities
+			// surface as issue comments (verified live), but only the most
+			// recent 20 are fetched, so a much older duplicate is not seen.
 			if w.hasIdenticalComment(ctx, issueID, msg) {
 				w.logger.Info("ci_watch_identical_comment_skip", "pr_url", prURL, "issue", issueID)
-				w.markReported(prURL, sha, "green")
+				w.markReported(prURL, verdictID, "green")
 				return
 			}
-			w.markReported(prURL, sha, "green")
+			// Post FIRST, mark after: postResult swallows final failure,
+			// and a marker written before a failed post would silence the
+			// report forever — the remount would dedup-skip a verdict that
+			// never reached the thread. A crash in the tiny post→mark
+			// window risks one duplicate, which the identical-comment
+			// guard above catches.
 			w.postResult(ctx, sessionID, linear.Response(msg))
+			w.markReported(prURL, verdictID, "green")
 			return
 		}
 
@@ -302,16 +319,30 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 
 		failure := describeFailedChecks(failed)
 
-		// Failure-verdict dedup, same keying as the green path: a remount
-		// observing the same red head must not re-report it. In-process fix
-		// rounds move to a new SHA (or hit the stale-head branch above), so
-		// marking here never suppresses the loop's own later verdicts.
-		if w.alreadyReported(prURL, sha, "fail") {
-			w.logger.Info("ci_watch_dedup_skip",
-				"pr_url", prURL, "head", shortSHA(sha), "verdict", "fail")
-			return
+		// Failure-verdict dedup, same keying as the green path — but only on
+		// round 0 (a fresh mount). Its purpose is cross-mount suppression:
+		// a remount observing an already-reported red head must not re-report
+		// it. In-process rounds have their own flow logic (stale-head branch,
+		// the cap), and with an unreadable head SHA the fallback identity is
+		// static, so applying dedup there would suppress round 2+ entirely.
+		// A fresh mount that CAN fix must resume rather than stay silent —
+		// the previous process may have crashed mid-fix-round after promising
+		// "attempting an automatic fix"; only a mount that cannot fix goes
+		// silent.
+		if round == 0 {
+			if w.alreadyReported(prURL, verdictID, "fail") {
+				if w.fixRound != nil && w.maxFixRounds > 0 {
+					w.logger.Info("ci_watch_dedup_resume_fix",
+						"pr_url", prURL, "head", shortSHA(sha))
+				} else {
+					w.logger.Info("ci_watch_dedup_skip",
+						"pr_url", prURL, "head", shortSHA(sha), "verdict", "fail")
+					return
+				}
+			} else {
+				w.markReported(prURL, verdictID, "fail")
+			}
 		}
-		w.markReported(prURL, sha, "fail")
 
 		// The row may have been superseded since the watch started (a
 		// /rerun on the issue reuses it for a new attempt, possibly on a
@@ -840,4 +871,16 @@ func checkNamesList(runs []checkRun) string {
 		}
 	}
 	return strings.Join(names, ", ")
+}
+
+// checksIdentity is the fallback dedup identity when the PR's head SHA is
+// unreadable: a stable rendering of the check results themselves. Two
+// remounts observing the same checks dedup against each other; any change
+// in name, status, or conclusion produces a new identity.
+func checksIdentity(runs []checkRun) string {
+	parts := make([]string, 0, len(runs))
+	for _, r := range runs {
+		parts = append(parts, r.Name+"|"+r.Status+"|"+r.Conclusion)
+	}
+	return "checks:" + strings.Join(parts, ";")
 }

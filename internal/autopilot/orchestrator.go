@@ -854,7 +854,7 @@ func (o *Orchestrator) reconcileCIWatchers() {
 			o.logger.Info("ci_watch_stop_linear_done",
 				"issue", row.IssueIdentifier, "pr", row.PRURL,
 				"linear_state", issue.StateName, "state_type", issue.StateType)
-			if err := o.db.KVSet("ci_watch_stop:"+row.PRURL, "linear_done"); err != nil {
+			if err := o.db.KVSet(ciWatchStopKey(row.PRURL), "linear_done"); err != nil {
 				o.logger.Warn("ci_watch_stop_marker_failed", "pr", row.PRURL, "err", err)
 			}
 			continue
