@@ -1415,6 +1415,9 @@ func (s *Store) IncrementAutoResumeCount(issueID string, attemptN int) (int, err
 // (by the watcher itself) or whose Linear issue is completed/canceled (by
 // the reconciler) are excluded too, via the kv ci_watch_stop marker — this
 // holds regardless of auto_pick_enabled, where DONE_MERGED is never written.
+// Note this also shapes DailyReportStats' OpenPRs: it counts PRs admiral is
+// still watching, which can undercount genuinely-open PRs whose issues were
+// resolved while the PR stayed open.
 func (s *Store) ListWatchableCITasks() ([]AdmiralTask, error) {
 	rows, err := s.DB.Query(`
 		SELECT issue_id, COALESCE(issue_identifier,''), state,

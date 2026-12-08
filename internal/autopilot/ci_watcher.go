@@ -262,7 +262,8 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 		}
 		if len(failed) == 0 {
 			checkNames := checkNamesList(runs)
-			msg := fmt.Sprintf("✅ All CI checks passed (%s). PR is ready for review: %s", checkNames, prURL)
+			base := fmt.Sprintf("✅ All CI checks passed (%s). PR is ready for review: %s", checkNames, prURL)
+			msg := base
 			if round > 0 {
 				msg += fmt.Sprintf("\n\n_(admiral: green after %d automatic fix round(s))_", round)
 			}
@@ -277,23 +278,28 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 					"pr_url", prURL, "head", shortSHA(sha), "verdict", "green")
 				return
 			}
-			// Belt and suspenders: an identical comment already on the
-			// issue thread means the report went out earlier (e.g. the
-			// dedup marker was lost) — never say it twice. Agent activities
-			// surface as issue comments (verified live), but only the most
-			// recent 20 are fetched, so a much older duplicate is not seen.
-			if w.hasIdenticalComment(ctx, issueID, msg) {
-				w.logger.Info("ci_watch_identical_comment_skip", "pr_url", prURL, "issue", issueID)
-				w.markReported(prURL, verdictID, "green")
-				return
+			// Identical-comment guard ONLY when no marker exists at all
+			// (lost KV, fresh DB): the message carries no head identity, so
+			// with a present-but-different marker (a new head) a text match
+			// against an older verdict would wrongly suppress this one.
+			// Compared on the note-less prefix so the remount's rebuild
+			// matches a green-after-fix-rounds post from a crashed process.
+			if last, _ := w.db.KVGet(ciWatchReportKey(prURL)); last == "" {
+				if w.hasIdenticalCommentPrefix(ctx, issueID, base) {
+					w.logger.Info("ci_watch_identical_comment_skip", "pr_url", prURL, "issue", issueID)
+					w.markReported(prURL, verdictID, "green")
+					return
+				}
 			}
 			// Post FIRST, mark after: postResult swallows final failure,
 			// and a marker written before a failed post would silence the
 			// report forever — the remount would dedup-skip a verdict that
 			// never reached the thread. A crash in the tiny post→mark
-			// window risks one duplicate, which the identical-comment
-			// guard above catches.
-			w.postResult(ctx, sessionID, linear.Response(msg))
+			// window risks one duplicate, caught by the identical-comment
+			// guard above.
+			if err := w.postResult(ctx, sessionID, linear.Response(msg)); err != nil {
+				return
+			}
 			w.markReported(prURL, verdictID, "green")
 			return
 		}
@@ -328,19 +334,16 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 		// A fresh mount that CAN fix must resume rather than stay silent —
 		// the previous process may have crashed mid-fix-round after promising
 		// "attempting an automatic fix"; only a mount that cannot fix goes
-		// silent.
-		if round == 0 {
-			if w.alreadyReported(prURL, verdictID, "fail") {
-				if w.fixRound != nil && w.maxFixRounds > 0 {
-					w.logger.Info("ci_watch_dedup_resume_fix",
-						"pr_url", prURL, "head", shortSHA(sha))
-				} else {
-					w.logger.Info("ci_watch_dedup_skip",
-						"pr_url", prURL, "head", shortSHA(sha), "verdict", "fail")
-					return
-				}
+		// silent. The verdict marker itself is written post-first in the
+		// report branches below, mirroring the green path.
+		if round == 0 && w.alreadyReported(prURL, verdictID, "fail") {
+			if w.fixRound != nil && w.maxFixRounds > 0 {
+				w.logger.Info("ci_watch_dedup_resume_fix",
+					"pr_url", prURL, "head", shortSHA(sha))
 			} else {
-				w.markReported(prURL, verdictID, "fail")
+				w.logger.Info("ci_watch_dedup_skip",
+					"pr_url", prURL, "head", shortSHA(sha), "verdict", "fail")
+				return
 			}
 		}
 
@@ -409,22 +412,31 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 		// Report-only when no runner is wired OR the operator configured
 		// zero rounds (ci_fix_max_rounds: 0). New() always wires a runner,
 		// so the config path is the one that matters in production.
+		// Post-first, mark-after (mirrors the green path): a verdict whose
+		// post permanently failed must not leave a marker that silences its
+		// remount retries.
 		if w.fixRound == nil || w.maxFixRounds <= 0 {
-			w.escalateCI(ctx, fmt.Sprintf(
+			if err := w.escalateCI(ctx, fmt.Sprintf(
 				"❌ CI failed on PR %s:\n%s\n\nAutomatic CI fixing is disabled (ci_fix_max_rounds is 0). Manual intervention needed — use `/rerun` on the issue.",
-				prURL, failure), sessionID, issueID, prURL)
+				prURL, failure), sessionID, issueID, prURL); err == nil {
+				w.markReported(prURL, verdictID, "fail")
+			}
 			return
 		}
 		if round >= w.maxFixRounds {
-			w.escalateCI(ctx, fmt.Sprintf(
+			if err := w.escalateCI(ctx, fmt.Sprintf(
 				"❌ CI failed on PR %s:\n%s\n\nadmiral attempted %d automatic fix round(s) without success. Manual intervention needed — use `/rerun` on the issue.",
-				prURL, failure, round), sessionID, issueID, prURL)
+				prURL, failure, round), sessionID, issueID, prURL); err == nil {
+				w.markReported(prURL, verdictID, "fail")
+			}
 			return
 		}
 
-		w.postResult(ctx, sessionID, linear.Response(fmt.Sprintf(
+		if err := w.postResult(ctx, sessionID, linear.Response(fmt.Sprintf(
 			"❌ CI failed:\n%s\n\nadmiral is attempting an automatic fix (round %d/%d).",
-			failure, round+1, w.maxFixRounds)))
+			failure, round+1, w.maxFixRounds))); err == nil {
+			w.markReported(prURL, verdictID, "fail")
+		}
 
 		if err := w.fixRound(ctx, task, failure); err != nil {
 			if errors.Is(err, errFixRoundInterrupted) {
@@ -526,8 +538,8 @@ func (w *CIWatcher) pollUntilFinal(ctx context.Context, repoDir string, prNumber
 // the admiral_tasks row FAILED with reason ci_failed — the human-recovery
 // path (use /rerun on the issue; /fix requires a DONE run) starts from
 // there.
-func (w *CIWatcher) escalateCI(ctx context.Context, msg, sessionID, issueID, prURL string) {
-	w.postResult(ctx, sessionID, linear.Response(msg))
+func (w *CIWatcher) escalateCI(ctx context.Context, msg, sessionID, issueID, prURL string) error {
+	postErr := w.postResult(ctx, sessionID, linear.Response(msg))
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	err := w.db.UpdateAdmiralTask(issueID, func(t *store.AdmiralTask) {
@@ -549,6 +561,7 @@ func (w *CIWatcher) escalateCI(ctx context.Context, msg, sessionID, issueID, prU
 	if err != nil {
 		w.logger.Warn("ci_watch_update_task_failed", "issue", issueID, "err", err)
 	}
+	return postErr
 }
 
 // describeFailedChecks renders the failing checks as a human-readable block:
@@ -597,6 +610,12 @@ func (w *CIWatcher) fetchHeadSHAEnv(ctx context.Context, dir string, prNumber in
 		return "", fmt.Errorf("parse gh pr view output: %w", err)
 	}
 	return v.HeadRefOid, nil
+}
+
+// FetchPRState is the ciWatcherInterface export of fetchPRState (the
+// reconciler's terminal-PR gate).
+func (w *CIWatcher) FetchPRState(ctx context.Context, repoDir string, prNumber int, ghUser string) string {
+	return w.fetchPRState(ctx, repoDir, prNumber, ghUser)
 }
 
 // fetchPRState returns the PR's GitHub state ("open" / "merged" / "closed"),
@@ -673,19 +692,23 @@ func (w *CIWatcher) alreadyReported(prURL, sha, verdict string) bool {
 	return last == sha+"|"+verdict
 }
 
-// hasIdenticalComment checks the issue's recent comments for an exact
-// duplicate of msg — the last-resort guard against saying the same thing
-// twice (e.g. after a lost dedup marker). Best-effort: a lookup failure
-// never suppresses the report.
-func (w *CIWatcher) hasIdenticalComment(ctx context.Context, issueID, msg string) bool {
+// hasIdenticalCommentPrefix checks the issue's recent comments for one that
+// starts with prefix — the last-resort guard against saying the same thing
+// twice (e.g. after a lost dedup marker). Prefix rather than exact match:
+// the green report's fix-round note varies between the crashed post and the
+// remount's rebuild. Agent activities surface as issue comments (verified
+// live), but only the most recent 20 are fetched, so a much older duplicate
+// is not seen. Best-effort: a lookup failure never suppresses the report.
+func (w *CIWatcher) hasIdenticalCommentPrefix(ctx context.Context, issueID, prefix string) bool {
 	ictx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	issue, err := w.lc.GetIssue(ictx, issueID)
 	if err != nil || issue == nil {
 		return false
 	}
+	prefix = strings.TrimSpace(prefix)
 	for _, c := range issue.Comments {
-		if strings.TrimSpace(c.Body) == strings.TrimSpace(msg) {
+		if strings.HasPrefix(strings.TrimSpace(c.Body), prefix) {
 			return true
 		}
 	}
@@ -789,13 +812,17 @@ func (w *CIWatcher) fetchPRChecks(ctx context.Context, dir string, prNumber int,
 	return runs, nil
 }
 
-func (w *CIWatcher) postResult(ctx context.Context, sessionID string, a linear.AgentActivity) {
+// postResult posts an agent activity to the session thread with transient
+// retries, returning the final error (nil on success). Verdict callers
+// check it before writing dedup markers: a failed post must not leave a
+// marker that silences the report forever.
+func (w *CIWatcher) postResult(ctx context.Context, sessionID string, a linear.AgentActivity) error {
 	delays := []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second}
 	var lastErr error
 	for attempt := 0; attempt <= len(delays); attempt++ {
 		err := w.lc.PostAgentActivity(ctx, sessionID, a)
 		if err == nil {
-			return
+			return nil
 		}
 		lastErr = err
 		if attempt < len(delays) {
@@ -803,6 +830,7 @@ func (w *CIWatcher) postResult(ctx context.Context, sessionID string, a linear.A
 		}
 	}
 	w.logger.Warn("ci_watch_post_failed", "session", sessionID, "err", lastErr)
+	return lastErr
 }
 
 // extractPRNumberFromURL extracts the PR number from a GitHub PR URL.

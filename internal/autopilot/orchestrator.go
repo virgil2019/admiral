@@ -800,6 +800,9 @@ type ciWatcherInterface interface {
 	WatchPR(ctx context.Context, prURL, repoDir, sessionID, issueID, ghUser string)
 	Watching(prURL string) bool
 	SetFixRound(fn func(ctx context.Context, task *store.AdmiralTask, failure string) error)
+	// FetchPRState backs the reconciler's terminal-PR gate (merged → stop
+	// marker without mounting; closed → skip, reopenable).
+	FetchPRState(ctx context.Context, repoDir string, prNumber int, ghUser string) string
 }
 
 // ciWatchReconcileInterval bounds how long an unwatched PR can sit without
@@ -858,6 +861,35 @@ func (o *Orchestrator) reconcileCIWatchers() {
 				o.logger.Warn("ci_watch_stop_marker_failed", "pr", row.PRURL, "err", err)
 			}
 			continue
+		}
+		// The issue is live again after having been terminal — clear the
+		// stale linear_done marker, or the row stays excluded forever even
+		// though a /fix on the same PR would need CI watching back.
+		if v, _ := o.db.KVGet(ciWatchStopKey(row.PRURL)); v == "linear_done" {
+			_ = o.db.KVSet(ciWatchStopKey(row.PRURL), "")
+			o.logger.Info("ci_watch_stop_cleared",
+				"issue", row.IssueIdentifier, "pr", row.PRURL)
+		}
+		// Terminal-PR gate, same semantics as the watcher's per-iteration
+		// check: a merged PR gets its stop marker right here without ever
+		// mounting (this is also what marks non-auto_pick projects whose
+		// DONE_MERGED is never written); a closed PR is reopenable, so it
+		// skips this tick without a marker instead of mounting a watch that
+		// would only log and exit.
+		switch prNumber, err := extractPRNumberFromURL(row.PRURL); {
+		case err != nil:
+			// Unparseable URL: fall through to the mount, which fails the
+			// same way and logs it.
+		default:
+			switch o.ciWatcher.FetchPRState(o.baseCtx(), repo.RepoDir, prNumber, strings.TrimSpace(repo.GhUser)) {
+			case "MERGED":
+				o.logger.Info("ci_watch_stop_pr_merged", "issue", row.IssueIdentifier, "pr", row.PRURL)
+				_ = o.db.KVSet(ciWatchStopKey(row.PRURL), "merged")
+				continue
+			case "CLOSED":
+				o.logger.Info("ci_watch_skip_pr_closed", "issue", row.IssueIdentifier, "pr", row.PRURL)
+				continue
+			}
 		}
 		o.logger.Info("ci_watch_remount",
 			"issue", row.IssueIdentifier, "pr", row.PRURL, "state", row.State)

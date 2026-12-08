@@ -1392,25 +1392,27 @@ func TestCIWatch_DedupMarkerRealStore(t *testing.T) {
 	}
 }
 
-// TestCIWatch_HasIdenticalComment: the belt-and-suspenders guard finds an
-// identical earlier comment on the issue and reports it.
+// TestCIWatch_HasIdenticalComment pins the identical-comment guard's prefix
+// semantics: the remount rebuilds the green message without the fix-round
+// note, so the comparison must match on the note-less prefix.
 func TestCIWatch_HasIdenticalComment(t *testing.T) {
-	msg := "✅ All CI checks passed (test). PR is ready for review: https://github.com/acme/repo/pull/7"
+	base := "✅ All CI checks passed (test). PR is ready for review: https://github.com/acme/repo/pull/7"
+	withNote := base + "\n\n_(admiral: green after 1 automatic fix round(s))_"
 	lc := &mockLinearClient{
 		GetIssueResult: &linear.Issue{
 			ID: "issue-1",
 			Comments: []linear.Comment{
 				{Body: "unrelated", UserName: "george"},
-				{Body: msg, UserName: "Claude Agent"},
+				{Body: withNote, UserName: "Claude Agent"},
 			},
 		},
 	}
 	w := newCIWatcher(lc, &mockStore{}, slog.New(slog.NewTextHandler(io.Discard, nil)), "gh", time.Second, time.Second, 0)
 
-	if !w.hasIdenticalComment(context.Background(), "issue-1", msg) {
-		t.Error("identical comment must be detected")
+	if !w.hasIdenticalCommentPrefix(context.Background(), "issue-1", base) {
+		t.Error("note-ful earlier comment must match the note-less prefix")
 	}
-	if w.hasIdenticalComment(context.Background(), "issue-1", msg+" tail") {
+	if w.hasIdenticalCommentPrefix(context.Background(), "issue-1", base+" tail") {
 		t.Error("a different comment must not match")
 	}
 }
@@ -1451,5 +1453,163 @@ func TestReconcileCIWatchers_StopsOnLinearDone(t *testing.T) {
 	}
 	if got := lc.PostCountSnapshot(); got != 0 {
 		t.Errorf("reconciler must not post for a done issue; got %d post(s)", got)
+	}
+}
+
+// TestCIWatch_GreenNewHeadNotSuppressedByIdenticalComment: the
+// identical-comment guard fires only when no report marker exists at all.
+// With a present-but-different marker (new head pushed), the marker is
+// authoritative — an older verdict's comment must not suppress the new
+// head's report.
+func TestCIWatch_GreenNewHeadNotSuppressedByIdenticalComment(t *testing.T) {
+	ghBin, dir := ciWatchStateAwareGh(t, ciWatchGreenJSON)
+	lc := &mockLinearClient{}
+	db := &mockStore{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w := newCIWatcher(lc, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+	prURL := "https://github.com/acme/repo/pull/7"
+
+	w.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+	if got := lc.PostCountSnapshot(); got != 1 {
+		t.Fatalf("first watch must post once; got %d", got)
+	}
+
+	// The thread now carries the first verdict's text, and a new push
+	// moved the head — the new verdict must still go out.
+	lc.GetIssueResult = &linear.Issue{
+		ID: "issue-1",
+		Comments: []linear.Comment{
+			{Body: "✅ All CI checks passed (test). PR is ready for review: " + prURL, UserName: "Claude Agent"},
+		},
+	}
+	ciWatchWriteFile(t, dir, "sha", "sha-h2")
+	w.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+
+	if got := lc.PostCountSnapshot(); got != 2 {
+		t.Errorf("a new head must be reported even with an identical-looking earlier comment; got %d post(s)", got)
+	}
+}
+
+// TestCIWatch_FailMarkerOnlyAfterSuccessfulPost: the escalation IS the
+// verdict report in report-only mode — a failed post must leave no marker
+// (the remount retries), a successful post writes it (and the next remount
+// then stays silent).
+func TestCIWatch_FailMarkerOnlyAfterSuccessfulPost(t *testing.T) {
+	ghBin, _ := ciWatchFakeGh(t, 999) // always red, same head
+	prURL := "https://github.com/acme/repo/pull/7"
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("failed post leaves no marker", func(t *testing.T) {
+		lc := &mockLinearClient{PostErr: fmt.Errorf("linear down")}
+		db := &mockStore{AdmiralTask: &store.AdmiralTask{
+			IssueID: "issue-1", State: store.JobStateDone, PRURL: prURL,
+		}}
+		w := newCIWatcher(lc, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+		w.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+		if marker, _ := db.KVGet(ciWatchReportKey(prURL)); marker != "" {
+			t.Errorf("failed escalation post must not write the dedup marker; got %q", marker)
+		}
+	})
+
+	t.Run("successful post writes marker and dedups", func(t *testing.T) {
+		lc := &mockLinearClient{}
+		db := &mockStore{AdmiralTask: &store.AdmiralTask{
+			IssueID: "issue-1", State: store.JobStateDone, PRURL: prURL,
+		}}
+		db.LiveAdmiralTask = db.AdmiralTask
+		w := newCIWatcher(lc, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+		w.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+		marker, _ := db.KVGet(ciWatchReportKey(prURL))
+		if marker == "" {
+			t.Fatal("successful escalation post must write the dedup marker")
+		}
+
+		// Remount: the marker (not the thread) keeps it silent.
+		lc2 := &mockLinearClient{}
+		w2 := newCIWatcher(lc2, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+		w2.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+		if got := lc2.PostCountSnapshot(); got != 0 {
+			t.Errorf("remount after successful report must stay silent; got %d post(s)", got)
+		}
+	})
+}
+
+// TestReconcileCIWatchers_ClearsStaleLinearDoneMarker: the issue is live
+// again (reopened) after having been terminal — the stale linear_done
+// marker must be cleared or the row stays excluded forever, and the PR
+// (still open) remounts normally.
+func TestReconcileCIWatchers_ClearsStaleLinearDoneMarker(t *testing.T) {
+	prURL := "https://github.com/acme/repo/pull/9"
+	lc := &mockLinearClient{
+		GetIssueResult: &linear.Issue{
+			ID: "issue-reopened", Identifier: "REOPEN-1", ProjectID: "proj-test",
+			StateName: "In Progress", StateType: "started",
+		},
+	}
+	db := &mockStore{
+		Repo: &store.Repo{
+			ProjectID: "proj-test", ProjectName: "T", RepoDir: t.TempDir(),
+			BaseBranch: "main", Enabled: true, GhUser: defaultTestGhUser,
+		},
+		WatchableCITasks: []store.AdmiralTask{{
+			IssueID: "issue-reopened", IssueIdentifier: "REOPEN-1",
+			State: store.JobStateDone, PRURL: prURL,
+		}},
+	}
+	if err := db.KVSet(ciWatchStopKey(prURL), "linear_done"); err != nil {
+		t.Fatal(err)
+	}
+	o := newTestOrchestrator(t, db, lc, &fakeGhProbe{})
+	mcw := &mockCIWatcher{watching: make(map[string]bool)}
+	o.ciWatcher = mcw
+
+	o.reconcileCIWatchers()
+
+	if marker, _ := db.KVGet(ciWatchStopKey(prURL)); marker != "" {
+		t.Errorf("stale linear_done marker must be cleared; got %q", marker)
+	}
+	mcw.mu.Lock()
+	mounted := len(mcw.mounted)
+	mcw.mu.Unlock()
+	if mounted != 1 {
+		t.Errorf("reopened issue's open PR must remount; mounts = %d", mounted)
+	}
+}
+
+// TestReconcileCIWatchers_MarksMergedPRWithoutMount: a PR merged since the
+// last tick gets its stop marker right in the reconciler — no watcher
+// mount, no comments. This is also the path that marks non-auto_pick
+// projects whose DONE_MERGED is never written.
+func TestReconcileCIWatchers_MarksMergedPRWithoutMount(t *testing.T) {
+	prURL := "https://github.com/acme/repo/pull/11"
+	ghBin, dir := ciWatchStateAwareGh(t, ciWatchGreenJSON)
+	ciWatchWriteFile(t, dir, "state", "MERGED")
+	lc := &mockLinearClient{
+		GetIssueResult: &linear.Issue{
+			ID: "issue-merged", Identifier: "MERGED-1", ProjectID: "proj-test",
+			StateName: "In Progress", StateType: "started",
+		},
+	}
+	db := &mockStore{
+		Repo: &store.Repo{
+			ProjectID: "proj-test", ProjectName: "T", RepoDir: dir,
+			BaseBranch: "main", Enabled: true, GhUser: defaultTestGhUser,
+		},
+		WatchableCITasks: []store.AdmiralTask{{
+			IssueID: "issue-merged", IssueIdentifier: "MERGED-1",
+			State: store.JobStateDone, PRURL: prURL,
+		}},
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	o := newTestOrchestrator(t, db, lc, &fakeGhProbe{})
+	o.ciWatcher = newCIWatcher(lc, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+
+	o.reconcileCIWatchers()
+
+	if marker, _ := db.KVGet(ciWatchStopKey(prURL)); marker != "merged" {
+		t.Errorf("stop marker = %q, want merged", marker)
+	}
+	if got := lc.PostCountSnapshot(); got != 0 {
+		t.Errorf("merged PR must post nothing during reconciliation; got %d post(s)", got)
 	}
 }
