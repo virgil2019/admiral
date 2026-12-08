@@ -1411,13 +1411,16 @@ func (s *Store) IncrementAutoResumeCount(issueID string, attemptN int) (int, err
 // reconciler mounts watchers for these on boot and on a ticker — daemon
 // restarts and crash windows otherwise leave the PR unwatched, and CI
 // failures during those gaps were silently lost. DONE_MERGED is excluded:
-// a merged PR has no CI to watch. Rows whose PR was observed merged/closed
-// (by the watcher itself) or whose Linear issue is completed/canceled (by
-// the reconciler) are excluded too, via the kv ci_watch_stop marker — this
-// holds regardless of auto_pick_enabled, where DONE_MERGED is never written.
-// Note this also shapes DailyReportStats' OpenPRs: it counts PRs admiral is
-// still watching, which can undercount genuinely-open PRs whose issues were
-// resolved while the PR stayed open.
+// a merged PR has no CI to watch. PRs observed merged (by the watcher or
+// the reconciler) are excluded via the kv ci_watch_stop marker regardless
+// of auto_pick_enabled, where DONE_MERGED is never written. linear_done
+// markers are deliberately NOT excluded here: the reconciler must keep
+// seeing those rows so it can re-check the Linear issue and clear the
+// marker when the issue leaves the terminal state (reopen) — excluding
+// them would make the exclusion permanent and silent. Consequences for
+// the other consumers: DailyReportStats' OpenPRs counts PRs admiral would
+// watch (open PRs of resolved issues included); review compensation skips
+// only merged PRs' rows.
 func (s *Store) ListWatchableCITasks() ([]AdmiralTask, error) {
 	rows, err := s.DB.Query(`
 		SELECT issue_id, COALESCE(issue_identifier,''), state,
@@ -1428,7 +1431,7 @@ func (s *Store) ListWatchableCITasks() ([]AdmiralTask, error) {
 		   AND NOT EXISTS (
 		       SELECT 1 FROM kv
 		        WHERE key = 'ci_watch_stop:' || pr_url
-		          AND COALESCE(value, '') != ''
+		          AND value = 'merged'
 		   )`,
 		JobStateDone, JobStateDoneThreadInconsistent)
 	if err != nil {

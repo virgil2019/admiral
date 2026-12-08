@@ -1033,6 +1033,15 @@ func (o *Orchestrator) dispatchRerun(ev linear.AgentEvent, task *store.AdmiralTa
 		"new_attempt_n", newAttempt,
 		"prior_pr", task.PRURL)
 
+	// A /rerun is a new attempt on the same issue: a prior CI verdict's
+	// dedup marker for the old PR must not silence the new attempt's
+	// report (report-only deployments especially, where the CI watcher
+	// would dedup-skip a same-head red re-run). The stop marker is kept —
+	// merged stays merged regardless of attempts.
+	if task.PRURL != "" {
+		_ = o.db.KVSet(ciWatchReportKey(task.PRURL), "")
+	}
+
 	// Fold rerun notes into PromptContext so the fresh claude run sees
 	// what the user actually wants this time.
 	rerunEv := ev

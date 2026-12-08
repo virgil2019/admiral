@@ -252,42 +252,49 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 		}
 
 		failed := failedChecks(runs)
-		// Dedup identity: the head SHA when readable, else a stable identity
-		// derived from the check results themselves — an empty SHA must not
-		// bypass dedup entirely (gh pr view can fail while gh pr checks
-		// succeeds).
-		verdictID := sha
-		if verdictID == "" {
-			verdictID = checksIdentity(runs)
-		}
+		// Dedup identities: the head SHA when readable, else additionally a
+		// stable identity derived from the check results themselves — an
+		// unreadable head must not bypass dedup, and partial gh failures
+		// make either identity flap between remounts.
+		checksID := checksIdentity(runs)
 		if len(failed) == 0 {
 			checkNames := checkNamesList(runs)
-			base := fmt.Sprintf("✅ All CI checks passed (%s). PR is ready for review: %s", checkNames, prURL)
+			// The head identity is part of the message so the
+			// identical-comment guard can tell head generations apart: a
+			// new push produces different text and must never be suppressed
+			// by an older verdict's comment.
+			base := fmt.Sprintf("✅ All CI checks passed (%s)", checkNames)
+			if sha != "" {
+				base += fmt.Sprintf(" on %s", shortSHA(sha))
+			}
+			base += fmt.Sprintf(". PR is ready for review: %s", prURL)
 			msg := base
 			if round > 0 {
 				msg += fmt.Sprintf("\n\n_(admiral: green after %d automatic fix round(s))_", round)
 			}
-			// Dedup, keyed on (PR, head SHA, verdict): the reconciler
+			// Dedup, keyed on (PR, head identity, verdict): the reconciler
 			// remounts this watch every interval, and each remount observes
 			// the same green head — without this, the same verdict posts
 			// forever until the issue goes Done. A new push moves the head
 			// and reports again. The marker is sqlite-backed, so it holds
 			// across daemon restarts.
-			if w.alreadyReported(prURL, verdictID, "green") {
+			if w.alreadyReported(prURL, sha, checksID, "green") {
 				w.logger.Info("ci_watch_dedup_skip",
 					"pr_url", prURL, "head", shortSHA(sha), "verdict", "green")
 				return
 			}
 			// Identical-comment guard ONLY when no marker exists at all
-			// (lost KV, fresh DB): the message carries no head identity, so
-			// with a present-but-different marker (a new head) a text match
-			// against an older verdict would wrongly suppress this one.
-			// Compared on the note-less prefix so the remount's rebuild
-			// matches a green-after-fix-rounds post from a crashed process.
+			// (lost KV, fresh DB): with a present marker the dedup above is
+			// authoritative. The head identity in the message keeps the
+			// prefix comparison head-aware — an older verdict's comment
+			// cannot match a new head's report. Agent activities surface as
+			// issue comments (verified live), the 20 fetched are the most
+			// recent (Linear returns them newest-first, verified live), and
+			// the prefix comparison absorbs the fix-round note difference.
 			if last, _ := w.db.KVGet(ciWatchReportKey(prURL)); last == "" {
 				if w.hasIdenticalCommentPrefix(ctx, issueID, base) {
 					w.logger.Info("ci_watch_identical_comment_skip", "pr_url", prURL, "issue", issueID)
-					w.markReported(prURL, verdictID, "green")
+					w.markReported(prURL, sha, checksID, "green")
 					return
 				}
 			}
@@ -300,7 +307,7 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 			if err := w.postResult(ctx, sessionID, linear.Response(msg)); err != nil {
 				return
 			}
-			w.markReported(prURL, verdictID, "green")
+			w.markReported(prURL, sha, checksID, "green")
 			return
 		}
 
@@ -336,7 +343,7 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 		// "attempting an automatic fix"; only a mount that cannot fix goes
 		// silent. The verdict marker itself is written post-first in the
 		// report branches below, mirroring the green path.
-		if round == 0 && w.alreadyReported(prURL, verdictID, "fail") {
+		if round == 0 && w.alreadyReported(prURL, sha, checksID, "fail") {
 			if w.fixRound != nil && w.maxFixRounds > 0 {
 				w.logger.Info("ci_watch_dedup_resume_fix",
 					"pr_url", prURL, "head", shortSHA(sha))
@@ -412,14 +419,17 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 		// Report-only when no runner is wired OR the operator configured
 		// zero rounds (ci_fix_max_rounds: 0). New() always wires a runner,
 		// so the config path is the one that matters in production.
-		// Post-first, mark-after (mirrors the green path): a verdict whose
-		// post permanently failed must not leave a marker that silences its
-		// remount retries.
+		// Post-first, mark-after (mirrors the green path): the marker
+		// records only a verdict that actually reached the thread. Note
+		// the retry story differs from green: escalateCI marks the row
+		// FAILED regardless of post success, so a failed escalation here
+		// is NOT retried by the reconciler (pre-existing behavior) — the
+		// marker merely stays consistent with what was posted.
 		if w.fixRound == nil || w.maxFixRounds <= 0 {
 			if err := w.escalateCI(ctx, fmt.Sprintf(
 				"❌ CI failed on PR %s:\n%s\n\nAutomatic CI fixing is disabled (ci_fix_max_rounds is 0). Manual intervention needed — use `/rerun` on the issue.",
 				prURL, failure), sessionID, issueID, prURL); err == nil {
-				w.markReported(prURL, verdictID, "fail")
+				w.markReported(prURL, sha, checksID, "fail")
 			}
 			return
 		}
@@ -427,7 +437,7 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 			if err := w.escalateCI(ctx, fmt.Sprintf(
 				"❌ CI failed on PR %s:\n%s\n\nadmiral attempted %d automatic fix round(s) without success. Manual intervention needed — use `/rerun` on the issue.",
 				prURL, failure, round), sessionID, issueID, prURL); err == nil {
-				w.markReported(prURL, verdictID, "fail")
+				w.markReported(prURL, sha, checksID, "fail")
 			}
 			return
 		}
@@ -435,7 +445,7 @@ func (w *CIWatcher) watch(ctx context.Context, prURL, repoDir, sessionID, issueI
 		if err := w.postResult(ctx, sessionID, linear.Response(fmt.Sprintf(
 			"❌ CI failed:\n%s\n\nadmiral is attempting an automatic fix (round %d/%d).",
 			failure, round+1, w.maxFixRounds))); err == nil {
-			w.markReported(prURL, verdictID, "fail")
+			w.markReported(prURL, sha, checksID, "fail")
 		}
 
 		if err := w.fixRound(ctx, task, failure); err != nil {
@@ -666,30 +676,43 @@ func (w *CIWatcher) markCIWatchStop(prURL, reason string) {
 	}
 }
 
-// markReported records that verdict (green|fail) was reported for the PR's
-// current head SHA, so a remount observing the identical verdict stays
-// silent. Empty SHAs are never recorded — an unreadable head cannot be
-// deduped against.
-func (w *CIWatcher) markReported(prURL, sha, verdict string) {
-	if sha == "" {
+// markReported records that verdict was reported for the PR head, keyed on
+// BOTH identities when known: the head SHA and the check-results identity.
+// Identities flap under partial gh failures (one remount cannot read the
+// head SHA but fetches checks, the next can), so matching either component
+// is what keeps a single verdict deduped across remounts. A marker with
+// both parts empty is never written.
+func (w *CIWatcher) markReported(prURL, sha, checksID, verdict string) {
+	if sha == "" && checksID == "" {
 		return
 	}
-	if err := w.db.KVSet(ciWatchReportKey(prURL), sha+"|"+verdict); err != nil {
+	if err := w.db.KVSet(ciWatchReportKey(prURL), sha+"|"+checksID+"|"+verdict); err != nil {
 		w.logger.Warn("ci_watch_report_marker_failed", "pr_url", prURL, "err", err)
 	}
 }
 
-// alreadyReported reports whether this exact (PR, head SHA, verdict) was
-// already posted.
-func (w *CIWatcher) alreadyReported(prURL, sha, verdict string) bool {
-	if sha == "" {
-		return false
-	}
+// alreadyReported reports whether this exact verdict was already posted.
+// The head SHA component matches across both remounts; the checks-results
+// component matches only when the marker was written head-less (that
+// remount could not read the SHA) — checks identity is head-agnostic, so
+// letting it match a head-ful marker would suppress a genuinely new
+// head's green report.
+func (w *CIWatcher) alreadyReported(prURL, sha, checksID, verdict string) bool {
 	last, err := w.db.KVGet(ciWatchReportKey(prURL))
 	if err != nil || last == "" {
 		return false
 	}
-	return last == sha+"|"+verdict
+	parts := strings.SplitN(last, "|", 3)
+	if len(parts) != 3 || parts[2] != verdict {
+		return false
+	}
+	if sha != "" && parts[0] == sha {
+		return true
+	}
+	if parts[0] == "" && sha == "" && checksID != "" && parts[1] == checksID {
+		return true
+	}
+	return false
 }
 
 // hasIdenticalCommentPrefix checks the issue's recent comments for one that
@@ -904,11 +927,12 @@ func checkNamesList(runs []checkRun) string {
 // checksIdentity is the fallback dedup identity when the PR's head SHA is
 // unreadable: a stable rendering of the check results themselves. Two
 // remounts observing the same checks dedup against each other; any change
-// in name, status, or conclusion produces a new identity.
+// in name, status, or conclusion produces a new identity. Deliberately free
+// of "|" — the report marker is a pipe-delimited triple.
 func checksIdentity(runs []checkRun) string {
 	parts := make([]string, 0, len(runs))
 	for _, r := range runs {
-		parts = append(parts, r.Name+"|"+r.Status+"|"+r.Conclusion)
+		parts = append(parts, r.Name+"~"+r.Status+"~"+r.Conclusion)
 	}
 	return "checks:" + strings.Join(parts, ";")
 }

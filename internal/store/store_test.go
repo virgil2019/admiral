@@ -991,10 +991,11 @@ func TestListWatchableCITasks(t *testing.T) {
 }
 
 // TestListWatchableCITasks_ExcludesStopMarkers: a row whose PR was observed
-// merged/closed (by the watcher) or whose Linear issue resolved (by the
-// reconciler) is excluded via the kv ci_watch_stop marker — regardless of
-// its task state and regardless of auto_pick_enabled (where DONE_MERGED is
-// never written).
+// merged (by the watcher or the reconciler) is excluded via the kv
+// ci_watch_stop marker = 'merged', regardless of auto_pick_enabled (where
+// DONE_MERGED is never written). linear_done markers are deliberately NOT
+// excluded: the reconciler must keep seeing those rows to re-check the
+// issue and clear the marker on reopen.
 func TestListWatchableCITasks_ExcludesStopMarkers(t *testing.T) {
 	s := newTestStore(t)
 	prMerged := "https://github.com/x/y/pull/10"
@@ -1026,11 +1027,18 @@ func TestListWatchableCITasks_ExcludesStopMarkers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListWatchableCITasks: %v", err)
 	}
-	if len(got) != 1 || got[0].PRURL != prLive {
-		t.Fatalf("want only the unmarked PR %s, got %v", prLive, got)
+	ids := map[string]bool{}
+	for _, r := range got {
+		ids[r.IssueID] = true
+	}
+	if len(got) != 2 || !ids["issue-stop-linear"] || !ids["issue-live"] {
+		t.Fatalf("want the linear_done-marked row (reconciler re-checks it) and the unmarked row, got %v", ids)
+	}
+	if ids["issue-stop-merged"] {
+		t.Fatalf("merged marker must exclude the row")
 	}
 
-	// Removing the marker makes the row watchable again (e.g. admin
+	// Removing the merged marker makes the row watchable again (e.g. admin
 	// resetting a task clears its evidence).
 	if err := s.KVSet("ci_watch_stop:"+prMerged, ""); err != nil {
 		t.Fatalf("kv clear: %v", err)
@@ -1039,7 +1047,7 @@ func TestListWatchableCITasks_ExcludesStopMarkers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListWatchableCITasks after clear: %v", err)
 	}
-	if len(got) != 2 {
+	if len(got) != 3 {
 		t.Fatalf("cleared marker must restore watchability; got %d rows", len(got))
 	}
 }

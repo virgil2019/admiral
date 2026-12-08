@@ -1474,12 +1474,14 @@ func TestCIWatch_GreenNewHeadNotSuppressedByIdenticalComment(t *testing.T) {
 		t.Fatalf("first watch must post once; got %d", got)
 	}
 
-	// The thread now carries the first verdict's text, and a new push
-	// moved the head — the new verdict must still go out.
+	// The thread now carries the first verdict's text (head-aware), and a
+	// new push moved the head — different text, the new verdict must go
+	// out even though the guard's marker is present and even without a
+	// marker at all.
 	lc.GetIssueResult = &linear.Issue{
 		ID: "issue-1",
 		Comments: []linear.Comment{
-			{Body: "✅ All CI checks passed (test). PR is ready for review: " + prURL, UserName: "Claude Agent"},
+			{Body: "✅ All CI checks passed (test) on sha-const. PR is ready for review: " + prURL, UserName: "Claude Agent"},
 		},
 	}
 	ciWatchWriteFile(t, dir, "sha", "sha-h2")
@@ -1611,5 +1613,61 @@ func TestReconcileCIWatchers_MarksMergedPRWithoutMount(t *testing.T) {
 	}
 	if got := lc.PostCountSnapshot(); got != 0 {
 		t.Errorf("merged PR must post nothing during reconciliation; got %d post(s)", got)
+	}
+}
+
+// TestCIWatch_GreenGuardSuppressesSameHeadOnly: with no marker at all
+// (lost KV), the identical-comment guard suppresses a re-report of the
+// SAME head, and nothing else.
+func TestCIWatch_GreenGuardSuppressesSameHeadOnly(t *testing.T) {
+	ghBin, _ := ciWatchStateAwareGh(t, ciWatchGreenJSON)
+	prURL := "https://github.com/acme/repo/pull/7"
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Marker lost, thread carries the same head's verdict → suppressed.
+	lc := &mockLinearClient{GetIssueResult: &linear.Issue{
+		ID: "issue-1",
+		Comments: []linear.Comment{
+			{Body: "✅ All CI checks passed (test) on sha-const. PR is ready for review: " + prURL, UserName: "Claude Agent"},
+		},
+	}}
+	db := &mockStore{}
+	w := newCIWatcher(lc, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+	w.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+	if got := lc.PostCountSnapshot(); got != 0 {
+		t.Errorf("same-head verdict with a matching thread comment must be suppressed; got %d post(s)", got)
+	}
+	if marker, _ := db.KVGet(ciWatchReportKey(prURL)); marker == "" {
+		t.Error("guard hit must record the marker so later remounts skip the thread fetch")
+	}
+}
+
+// TestCIWatch_DedupMatchesHeadlessRemounts: in an environment where gh pr
+// view persistently fails but gh pr checks works, remounts run head-less —
+// the checks-results identity is what dedups them against each other (and
+// must NOT dedup against a head-ful marker: checks identity is
+// head-agnostic, so a mixed pair conservatively re-posts).
+func TestCIWatch_DedupMatchesHeadlessRemounts(t *testing.T) {
+	ghBin, _ := ciWatchFakeGh(t, 0) // pr view unparseable → head-less; checks all green
+	prURL := "https://github.com/acme/repo/pull/7"
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	lc := &mockLinearClient{}
+	db := &mockStore{
+		AdmiralTask: &store.AdmiralTask{
+			IssueID: "issue-1", State: store.JobStateDone, PRURL: prURL,
+		},
+	}
+	db.LiveAdmiralTask = db.AdmiralTask
+	w := newCIWatcher(lc, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+	w.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+	if got := lc.PostCountSnapshot(); got != 1 {
+		t.Fatalf("first head-less remount must post once; got %d", got)
+	}
+
+	w2 := newCIWatcher(lc, db, logger, ghBin, 10*time.Millisecond, 5*time.Second, 0)
+	w2.watch(context.Background(), prURL, "", "sess-1", "issue-1", defaultTestGhUser)
+	if got := lc.PostCountSnapshot(); got != 1 {
+		t.Errorf("second head-less remount must stay deduped; got %d total post(s)", got)
 	}
 }
