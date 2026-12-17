@@ -25,10 +25,7 @@ import (
 // shared across the latter two; review.body / review.state live under
 // "review" for the first.
 type reviewPayload struct {
-	Review *struct {
-		Body  string `json:"body"`
-		State string `json:"state"`
-	} `json:"review,omitempty"`
+	Review  *ghpkg.PMReview `json:"review,omitempty"`
 	Comment *struct {
 		Body string `json:"body"`
 	} `json:"comment,omitempty"`
@@ -77,6 +74,15 @@ func (o *Orchestrator) HandleReviewEvent(ctx context.Context, row *store.EventIn
 	}
 
 	reviewBody := extractReviewBody(row.PayloadJSON, row.Action)
+	if ghpkg.IsPMReview(reviewBody) {
+		pm, instructions, err := pmRequest(row, task)
+		if err != nil {
+			o.logger.Warn("pm_review_rejected", "pr", prURL, "err", err)
+			return
+		}
+		go o.runReview(task, instructions, pm)
+		return
+	}
 	reviewState := extractReviewState(row.PayloadJSON, row.Action)
 
 	// APPROVED with no body has no code feedback to address. Skip the claude
@@ -89,7 +95,7 @@ func (o *Orchestrator) HandleReviewEvent(ctx context.Context, row *store.EventIn
 		return
 	}
 
-	go o.runReview(task, reviewBody)
+	go o.runReview(task, reviewBody, nil)
 }
 
 // runReview is the background goroutine for a GitHub review event. Steps:
@@ -110,7 +116,7 @@ func (o *Orchestrator) HandleReviewEvent(ctx context.Context, row *store.EventIn
 // inside runReview are surfaced on the PR as a comment reply (best-effort),
 // and — when the run cannot even resolve the repo or its gh account, so there
 // is no PR client to reply with — on the Linear thread instead.
-func (o *Orchestrator) runReview(task *store.AdmiralTask, reviewBody string) {
+func (o *Orchestrator) runReview(task *store.AdmiralTask, reviewBody string, pm *pmRepair) {
 	defer o.beginRun(task.IssueID)()
 	defer func() {
 		if r := recover(); r != nil {
@@ -130,11 +136,21 @@ func (o *Orchestrator) runReview(task *store.AdmiralTask, reviewBody string) {
 	ctx, cancel := context.WithTimeout(o.baseCtx(), prFixBudget(o.cfg.MaxRunSeconds, o.cfg.VerifyMaxRetries))
 	defer cancel()
 
-	deps, stage, err := o.resolvePRFixDeps(ctx, task)
+	if pm != nil {
+		if err := o.pmRound(task, pm, false); err != nil {
+			o.logger.Info("pm_review_skipped", "pr", task.PRURL, "err", err)
+			return
+		}
+	}
+	deps, stage, err := o.preparePRFix(ctx, task, pm)
 	if err != nil {
 		o.logger.Error("review_run_prepare_failed",
 			"stage", stage, "issue", task.IssueIdentifier, "err", err)
 		switch stage {
+		case prFixStagePMTarget:
+			// A stale or withdrawn review must not create fresh discussion
+			// on a PR. The publisher can escalate a missing commit.
+			return
 		case prFixStageRepo:
 			// err carries the actionable reason (no repo, or a disabled repo
 			// with the PATCH that re-enables it); dropping it leaves the
@@ -170,6 +186,17 @@ func (o *Orchestrator) runReview(task *store.AdmiralTask, reviewBody string) {
 
 	prompt := buildReviewPrompt(o.cfg.ReviewSkill, task.PRURL, task.Branch, deps.baseBranch, reviewBody, diff)
 
+	if pm != nil {
+		if err := pm.checkWorktree(ctx, task, deps.worktree, false); err != nil {
+			o.logger.Warn("pm_review_worktree_rejected", "pr", task.PRURL, "err", err)
+			return
+		}
+		if err := o.pmRound(task, pm, true); err != nil {
+			o.logger.Error("pm_review_claim_failed", "pr", task.PRURL, "err", err)
+			return
+		}
+		prompt += "\nCommit locally only. Admiral will push after validation. Do not post replies."
+	}
 	out, err := o.runPRFix(ctx, task, deps, prompt)
 	if err != nil {
 		var gateFail *gateFailureError
@@ -194,10 +221,24 @@ func (o *Orchestrator) runReview(task *store.AdmiralTask, reviewBody string) {
 			return
 		}
 		o.logger.Error("review_run_claude_failed", "pr", task.PRURL, "err", err)
+		if pm != nil {
+			_ = deps.replier.Fail(ctx, "admiral: PM repair failed. Check the daemon log before retrying manually.")
+			return
+		}
 		_ = deps.replier.Fail(ctx, fmt.Sprintf("admiral: review run failed: %v", err))
 		return
 	}
 
+	if pm != nil {
+		if out.Pushed {
+			// The new commit is the PM's re-review signal. An automatic reply
+			// would also look like an unresolved human discussion.
+			o.logger.Info("pm_review_pushed", "pr", task.PRURL, "round", pm.round)
+		} else {
+			_ = deps.replier.Fail(ctx, "admiral: PM repair push failed. Manual review needed.")
+		}
+		return
+	}
 	output := out.Output
 	if !out.Pushed {
 		if o.shuttingDown() || errors.Is(ctx.Err(), context.Canceled) {
@@ -231,6 +272,7 @@ func (o *Orchestrator) runReview(task *store.AdmiralTask, reviewBody string) {
 // message per stage: repo/identity failures have no PR client to reply with
 // (Linear thread only); a worktree failure can still fail the PR comment.
 const (
+	prFixStagePMTarget = "pm_target"
 	prFixStageRepo     = "repo"
 	prFixStageIdentity = "identity"
 	prFixStageWorktree = "worktree"
@@ -299,6 +341,8 @@ func prFixBudget(maxRunSeconds, verifyMaxRetries int) time.Duration {
 // a PR client that authenticates as the repo's registered account, the child
 // env for claude/gh subprocesses, and a synced worktree on the task's branch.
 type prFixDeps struct {
+	pm         *pmRepair
+	repo       *store.Repo
 	client     ghpkg.PRClient
 	replier    Replier
 	env        []string
@@ -315,6 +359,10 @@ type prFixDeps struct {
 // non-nil once the client exists (worktree stage) so the caller can still
 // reply on the PR.
 func (o *Orchestrator) resolvePRFixDeps(ctx context.Context, task *store.AdmiralTask) (*prFixDeps, string, error) {
+	return o.preparePRFix(ctx, task, nil)
+}
+
+func (o *Orchestrator) preparePRFix(ctx context.Context, task *store.AdmiralTask, pm *pmRepair) (*prFixDeps, string, error) {
 	repo, err := o.resolveRepoForReview(ctx, task)
 	if err != nil {
 		return nil, prFixStageRepo, err
@@ -333,6 +381,8 @@ func (o *Orchestrator) resolvePRFixDeps(ctx context.Context, task *store.Admiral
 		return nil, prFixStageIdentity, err
 	}
 	deps := &prFixDeps{
+		pm:         pm,
+		repo:       repo,
 		client:     client,
 		replier:    NewGitHubReplier(client, task.PRURL),
 		baseBranch: repo.BaseBranch,
@@ -348,6 +398,14 @@ func (o *Orchestrator) resolvePRFixDeps(ctx context.Context, task *store.Admiral
 		return deps, prFixStageIdentity, err
 	}
 	deps.env = env
+	if pm != nil {
+		if err := o.checkPMTask(ctx, task, repo); err != nil {
+			return deps, prFixStagePMTarget, err
+		}
+		if err := pm.checkRemote(ctx, task, deps, o.cfg.GhBin); err != nil {
+			return deps, prFixStagePMTarget, err
+		}
+	}
 
 	worktreePath, err := ensureReviewWorktree(ctx, repo.RepoDir, task)
 	if err != nil {
@@ -465,6 +523,17 @@ func (o *Orchestrator) runPRFix(ctx context.Context, task *store.AdmiralTask, de
 		}
 	}
 
+	if pm := deps.pm; pm != nil {
+		if err := o.checkPMTask(ctx, task, deps.repo); err != nil {
+			return prFixOutcome{}, err
+		}
+		if err := pm.checkWorktree(ctx, task, deps.worktree, true); err != nil {
+			return prFixOutcome{}, err
+		}
+		if err := pm.checkRemote(ctx, task, deps, o.cfg.GhBin); err != nil {
+			return prFixOutcome{}, err
+		}
+	}
 	pushed := true
 	pushErrMsg := ""
 	if pushErr := runCmd(ctx, deps.worktree, "git", "push", "origin", task.Branch); pushErr != nil {

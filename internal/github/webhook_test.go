@@ -804,3 +804,16 @@ func TestServeHTTP_SkipsIssueCommentNilComment(t *testing.T) {
 		t.Errorf("nil-comment issue_comment must not enqueue, got %d", len(st.calls))
 	}
 }
+
+func TestSharedLoginPassesReservedReviewToVerifier(t *testing.T) {
+	wh, st := newTestWebhook(t, "same")
+	raw := `{"action":"submitted","pull_request":{"html_url":"https://github.com/owner/repo/pull/1"},"review":{"id":91,"user":{"login":"same"},"state":"commented","body":"<!-- omni-forge:repair:v1 ... -->"},"sender":{"login":"same"}}`
+	for i, body := range []string{raw, strings.Replace(raw, "omni-forge:repair", "ordinary", 1),
+		strings.Replace(raw, `"sender":{"login":"same"`, `"sender":{"login":"other"`, 1)} {
+		req := signedRequest(t, "the-secret", eventReview, "delivery", []byte(body))
+		wh.Handler().ServeHTTP(httptest.NewRecorder(), req)
+		if len(st.calls) != 1 || st.calls[0].commentID != "pm-review:91" || st.calls[0].payloadJSON != raw {
+			t.Fatalf("case %d: %#v", i, st.calls)
+		}
+	}
+}

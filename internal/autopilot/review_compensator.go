@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 	"time"
 
+	ghpkg "github.com/georgehuang/admiral/internal/github"
 	"github.com/georgehuang/admiral/internal/store"
 )
 
@@ -16,14 +19,7 @@ var reviewCompensationInterval = 5 * time.Minute
 
 // ghReview / ghComment are the fields compensateReviews needs from `gh api`
 // responses.
-type ghReview struct {
-	ID    int    `json:"id"`
-	State string `json:"state"`
-	Body  string `json:"body"`
-	User  struct {
-		Login string `json:"login"`
-	} `json:"user"`
-}
+type ghReview = ghpkg.PMReview
 
 type ghComment struct {
 	ID   int    `json:"id"`
@@ -92,12 +88,18 @@ func (o *Orchestrator) compensateReviews() {
 // re-enqueues the rest.
 func (o *Orchestrator) processFeedback(row store.AdmiralTask, ghUser string, reviews []ghReview, comments []ghComment) {
 	for _, r := range reviews {
-		if r.State == "PENDING" || strings.EqualFold(r.User.Login, ghUser) {
+		pm := ghpkg.IsPMReview(r.Body)
+		if r.State == "PENDING" || (!pm && strings.EqualFold(r.User.Login, ghUser)) {
 			continue
 		}
+		commentID := ""
+		if pm {
+			commentID = fmt.Sprintf("pm-review:%d", r.ID)
+		}
+		r.State = strings.ToLower(r.State)
 		o.enqueueLostFeedback(row, "submitted", "review",
-			fmt.Sprintf("gh-recon-review-%d", r.ID), "",
-			map[string]any{"review": map[string]any{"body": r.Body, "state": strings.ToLower(r.State)}})
+			fmt.Sprintf("gh-recon-review-%d", r.ID), commentID,
+			map[string]any{"review": r})
 	}
 	for _, c := range comments {
 		if strings.EqualFold(c.User.Login, ghUser) {
@@ -140,9 +142,9 @@ func (o *Orchestrator) ghEnvForAccount(ctx context.Context, ghUser string) ([]st
 	return o.accounts.EnvFor(ctx, strings.TrimSpace(ghUser))
 }
 
-// fetchRecentFeedback pulls the newest submitted reviews and inline review
-// comments for prURL. Lost feedback is by definition recent, so only the
-// newest per_page entries are consulted.
+// With PM repair enabled, scan every review page. GitHub lists reviews
+// oldest first. Keep the existing window for ordinary feedback, so enabling
+// this feature cannot replay years of unrelated comments.
 func (o *Orchestrator) fetchRecentFeedback(ctx context.Context, repoDir, prURL string, env []string) ([]ghReview, []ghComment, error) {
 	owner, repo, err := parseOwnerRepo(prURL)
 	if err != nil {
@@ -152,17 +154,35 @@ func (o *Orchestrator) fetchRecentFeedback(ctx context.Context, repoDir, prURL s
 	if err != nil {
 		return nil, nil, err
 	}
-	reviewsOut, err := captureCmd(ctx, repoDir, "gh", "api",
-		fmt.Sprintf("repos/%s/%s/pulls/%d/reviews?per_page=10", owner, repo, num))
+	gh := "gh"
+	if o.cfg != nil && o.cfg.GhBin != "" {
+		gh = o.cfg.GhBin
+	}
+	base := fmt.Sprintf("repos/%s/%s/pulls/%d", owner, repo, num)
+	args := []string{"api", "--hostname", "github.com", base + "/reviews?per_page=10"}
+	if os.Getenv("ADMIRAL_PM_REVIEW_LOGIN") != "" && os.Getenv("ADMIRAL_PM_REVIEW_PUBLIC_KEY") != "" {
+		args = append(args, "--paginate")
+	}
+	reviewsOut, err := captureCmdEnv(ctx, repoDir, env, gh, args...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("fetch reviews: %w (output: %s)", err, truncate(reviewsOut, 400))
 	}
 	var reviews []ghReview
-	if err := json.Unmarshal([]byte(reviewsOut), &reviews); err != nil {
-		return nil, nil, fmt.Errorf("parse reviews: %w", err)
+	dec := json.NewDecoder(strings.NewReader(reviewsOut))
+	for page := 0; ; page++ {
+		var items []ghReview
+		if err := dec.Decode(&items); err == io.EOF && page > 0 {
+			break
+		} else if err != nil {
+			return nil, nil, fmt.Errorf("parse reviews: %w", err)
+		}
+		for _, r := range items {
+			if page == 0 || ghpkg.IsPMReview(r.Body) {
+				reviews = append(reviews, r)
+			}
+		}
 	}
-	commentsOut, err := captureCmd(ctx, repoDir, "gh", "api",
-		fmt.Sprintf("repos/%s/%s/pulls/%d/comments?per_page=10", owner, repo, num))
+	commentsOut, err := captureCmdEnv(ctx, repoDir, env, gh, "api", "--hostname", "github.com", base+"/comments?per_page=10")
 	if err != nil {
 		return nil, nil, fmt.Errorf("fetch comments: %w (output: %s)", err, truncate(commentsOut, 400))
 	}
