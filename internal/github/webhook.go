@@ -119,12 +119,7 @@ type rawReviewEvent struct {
 			HTMLURL string `json:"html_url"`
 		} `json:"pull_request,omitempty"`
 	} `json:"issue,omitempty"`
-	Review *struct {
-		ID   int64 `json:"id"`
-		User struct {
-			Login string `json:"login"`
-		} `json:"user"`
-	} `json:"review,omitempty"`
+	Review  *PMReview `json:"review,omitempty"`
 	Comment *struct {
 		ID   int64  `json:"id"`
 		Body string `json:"body"`
@@ -265,7 +260,7 @@ func (h *Webhook) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 				"delivery", deliveryID)
 			return
 		}
-		commentID = p.Review.ID
+		commentID = int64(p.Review.ID)
 		authorLogin = p.Review.User.Login
 	case eventReviewComment, eventIssueComment:
 		if p.Comment == nil {
@@ -290,7 +285,13 @@ func (h *Webhook) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 	// Loop guard: skip events authored by admiral's own bot identity.
 	// Check both the top-level sender and the review/comment author —
 	// they usually match but defense in depth costs nothing.
-	if h.botLogin != "" && (p.Sender.Login == h.botLogin || authorLogin == h.botLogin) {
+	// A PM may share admiral's account. Only reserved reviews can cross
+	// this filter, and the dispatcher then requires a valid signature.
+	pm := eventType == eventReview && IsPMReview(p.Review.Body)
+	if pm && !strings.EqualFold(authorLogin, p.Sender.Login) {
+		return
+	}
+	if !pm && h.botLogin != "" && (p.Sender.Login == h.botLogin || authorLogin == h.botLogin) {
 		h.logger.Debug("github_webhook_skip_self",
 			"bot", h.botLogin,
 			"sender", p.Sender.Login,
@@ -306,6 +307,9 @@ func (h *Webhook) serveHTTP(rw http.ResponseWriter, r *http.Request) {
 	sessionID := prURL
 	action := eventType + "." + p.Action
 	commentIDStr := strconv.FormatInt(commentID, 10)
+	if pm {
+		commentIDStr = "pm-review:" + commentIDStr
+	}
 
 	fresh, err := h.store.EnqueueEventWithSource(
 		"github",

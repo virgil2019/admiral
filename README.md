@@ -288,7 +288,7 @@ admiral closes the loop on the PRs it opens: when a reviewer leaves
 feedback, admiral receives it via a **GitHub webhook** and runs claude to
 address the comments. This is **separate from the Linear webhook** and must
 be configured **per repo** (GitHub → repo **Settings → Webhooks → Add
-webhook**). Without it, admiral opens PRs but never reacts to reviews.
+webhook**). A five-minute poll also recovers missed submitted reviews.
 
 - **Payload URL**: `https://<your-tunnel>/github/webhook`
   — note the `/github/webhook` path. It's distinct from Linear's `/webhook`,
@@ -310,6 +310,48 @@ webhook**). Without it, admiral opens PRs but never reacts to reviews.
 > human reviewer uses the **same** GitHub account as `gh_bot_login`, their
 > review comments get dropped too. Either review from a different account,
 > or leave `gh_bot_login` empty (the self-comment sentinel still guards loops).
+
+### Optional signed repair reviews
+
+A project manager can request a bounded repair on a PR that admiral
+already owns. Set both environment variables on `admiral-autopilot`
+and restart it before enabling the publisher.
+
+- `ADMIRAL_PM_REVIEW_LOGIN` is the exact GitHub account publishing reviews.
+  It may share the account admiral uses to push.
+- `ADMIRAL_PM_REVIEW_PUBLIC_KEY` is the 32-byte Ed25519 public key encoded
+  as 64 hex digits. Keep the private seed on the publisher only. This
+  trust applies to the daemon's enabled repositories.
+
+The publisher submits a GitHub `COMMENT` review on the reviewed commit.
+The wire format is shown below. Replace every placeholder, including
+the angle brackets, with its value.
+
+```text
+<!-- omni-forge:repair:v1 <128 lowercase signature hex digits> -->
+Repository: <owner/repository>
+PR: <number>
+Issue: <issue identifier>
+Branch: <head branch>
+Head: <40 lowercase commit hex digits>
+Round: <1 or 2>
+
+<instructions>
+```
+
+Sign the UTF-8 bytes of `omni-forge:repair:v1`, one LF, then everything
+from `Repository` through the last instruction, with LF line endings and
+no trailing newline. Admiral reserves `omni-forge:repair` even when
+trust is disabled. Invalid or copied markers never become ordinary
+review feedback.
+
+The webhook and poll share one review ID. Under the branch lock, admiral
+checks the active issue, task, origin, review, open PR and checked-out head.
+It records each round in SQLite before starting the coder and rechecks
+the target before pushing. Round 2 requires a different head. A successful
+push lets the publisher review the new commit without any extra comment or
+Linear notice. An interrupted or failed run consumes its round. Check the
+PR and daemon logs, then use the existing manual `/fix` command if needed.
 
 ### Run
 
