@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	ghpkg "github.com/georgehuang/admiral/internal/github"
-	"github.com/georgehuang/admiral/internal/linear"
 	"github.com/georgehuang/admiral/internal/store"
 )
 
@@ -54,8 +53,23 @@ func (o *Orchestrator) checkPMTask(ctx context.Context, task *store.AdmiralTask,
 		return err
 	}
 	if issue == nil || issue.ID != task.IssueID || issue.Identifier != task.IssueIdentifier ||
-		issue.ProjectID == "" || issue.ProjectID != repo.ProjectID || issue.StateType == "" || linear.IsTerminalStateType(issue.StateType) {
+		issue.ProjectID == "" || issue.ProjectID != repo.ProjectID || issue.StateType != "started" || strings.EqualFold(issue.StateName, "Blocked") {
 		return errors.New("PM repair issue has changed or closed")
+	}
+	// The review can arrive late or wait for another run. A live handoff
+	// must still exist both before coding and before the guarded push.
+	for _, label := range issue.Labels {
+		switch strings.ToLower(strings.TrimSpace(label)) {
+		case "blocked:execution", "hold", "blocked", "manual-only":
+			return errors.New("PM repair issue is on hold")
+		}
+	}
+	delegate, err := o.lc.GetIssueDelegate(ctx, issue.ID)
+	if err != nil {
+		return err
+	}
+	if delegate == "" || delegate != o.botUserID {
+		return errors.New("PM repair delegation has changed")
 	}
 	active, err := o.db.GetRepoByProjectID(issue.ProjectID)
 	if err != nil {
@@ -104,10 +118,16 @@ func (pm *pmRepair) checkRemote(ctx context.Context, task *store.AdmiralTask, de
 		return errors.New("PM review changed")
 	}
 	var pr struct {
-		State string
-		Draft bool
-		URL   string `json:"html_url"`
-		Head  struct {
+		State              string
+		Draft              bool
+		Locked             bool
+		Labels             []json.RawMessage `json:"labels"`
+		RequestedReviewers []json.RawMessage `json:"requested_reviewers"`
+		RequestedTeams     []json.RawMessage `json:"requested_teams"`
+		Comments           *int              `json:"comments"`
+		ReviewComments     *int              `json:"review_comments"`
+		URL                string            `json:"html_url"`
+		Head               struct {
 			Ref, SHA string
 			Repo     struct {
 				Name string `json:"full_name"`
@@ -117,6 +137,10 @@ func (pm *pmRepair) checkRemote(ctx context.Context, task *store.AdmiralTask, de
 	}
 	if err := read(base, &pr); err != nil {
 		return err
+	}
+	if pr.Locked || pr.Labels == nil || len(pr.Labels) > 0 || pr.RequestedReviewers == nil || len(pr.RequestedReviewers) > 0 ||
+		pr.RequestedTeams == nil || len(pr.RequestedTeams) > 0 || pr.Comments == nil || *pr.Comments != 0 || pr.ReviewComments == nil || *pr.ReviewComments != 0 {
+		return errors.New("PM repair needs a current undisputed PR")
 	}
 	if pr.State != "open" || pr.Draft || pr.URL != task.PRURL || pr.Head.Ref != task.Branch ||
 		pr.Head.SHA != pm.review.CommitID || !strings.EqualFold(pr.Head.Repo.Name, slug) ||

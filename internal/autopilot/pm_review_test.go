@@ -47,7 +47,10 @@ func TestPMRepairSamePR(t *testing.T) {
 		Enabled: true, BaseBranch: "main", VerifyCmd: "grep -q 'repaired' README"}}
 	lc := &mockLinearClient{GetIssueResult: &linear.Issue{ID: "iss", ProjectID: "project", Identifier: "DEV-1", StateType: "started"}}
 	client := &mockPRClient{}
+	const bot = "review-executor"
+	lc.DelegateByIssue = map[string]string{task.IssueID: bot}
 	o := newReviewOrchestrator(db, lc, client)
+	o.SetBotUserID(bot)
 	o.cfg.GhBin = file("gh", `#!/bin/sh
 set -eu
 [ "$GH_TOKEN" = tok-admiral ]
@@ -96,11 +99,13 @@ if [ -f "$PM_FIXTURE/change-state" ]; then echo '{}' >"$PM_FIXTURE/pr"; fi
 		}
 		return pm, instructions
 	}
-	pr := fmt.Sprintf(`{"state":"open","html_url":%q,"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/repo"}},"base":{"ref":"main"}}`,
+	pr := fmt.Sprintf(`{"state":"open","labels":[],"requested_teams":[],"requested_reviewers":[],"comments":0,"review_comments":0,"html_url":%q,"head":{"ref":%q,"sha":%q,"repo":{"full_name":"owner/repo"}},"base":{"ref":"main"}}`,
 		task.PRURL, task.Branch, first)
 	pm, instructions := request(1, first)
 	for name, bad := range map[string]string{
 		"closed":         strings.Replace(pr, "open", "closed", 1),
+		"new discussion": strings.Replace(pr, `"comments":0`, `"comments":1`, 1),
+		"new label":      strings.Replace(pr, `"labels":[]`, `"labels":[{}]`, 1),
 		"draft":          strings.Replace(pr, "{", `{"draft":true,`, 1),
 		"foreign":        strings.Replace(pr, `"full_name":"owner/repo"`, `"full_name":"other/repo"`, 1),
 		"changed head":   strings.Replace(pr, first, strings.Repeat("a", 40), 1),
@@ -123,6 +128,15 @@ if [ -f "$PM_FIXTURE/change-state" ]; then echo '{}' >"$PM_FIXTURE/pr"; fi
 	lc.GetIssueResult.StateType = "completed"
 	o.runReview(task, instructions, pm)
 	lc.GetIssueResult.StateType = "started"
+	lc.GetIssueResult.Labels = []string{"blocked:execution"}
+	o.runReview(task, instructions, pm)
+	lc.GetIssueResult.Labels = []string{"owner-review"}
+	lc.DelegateByIssue[task.IssueID] = "another-executor"
+	o.runReview(task, instructions, pm)
+	if err := o.pmRound(task, pm, false); err != nil {
+		t.Fatal("consumed blocked or reassigned repair")
+	}
+	lc.DelegateByIssue[task.IssueID] = bot
 	o.runReview(task, instructions, pm)
 	second := originHead()
 	if first == second || len(client.postedComments) != 0 || lc.GetPostedBody() != "" {
@@ -130,6 +144,7 @@ if [ -f "$PM_FIXTURE/change-state" ]; then echo '{}' >"$PM_FIXTURE/pr"; fi
 	}
 	// The same event cannot spend another slot, including across restart.
 	o = newReviewOrchestrator(db, lc, client)
+	o.SetBotUserID(bot)
 	o.cfg.GhBin, o.cfg.ClaudeBin = filepath.Join(dir, "gh"), filepath.Join(dir, "claude")
 	o.runReview(task, instructions, pm)
 	same, _ := request(2, first)

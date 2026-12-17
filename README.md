@@ -346,7 +346,8 @@ trust is disabled. Invalid or copied markers never become ordinary
 review feedback.
 
 The webhook and poll share one review ID. Under the branch lock, admiral
-checks the active issue, task, origin, review, open PR and checked-out head.
+checks the active issue and its current delegation, task, origin, review,
+open PR, discussion counts, requested reviewers and checked-out head.
 It records each round in SQLite before starting the coder and rechecks
 the target before pushing. Round 2 requires a different head. A successful
 push lets the publisher review the new commit without any extra comment or
